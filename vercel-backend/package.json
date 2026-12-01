@@ -1,0 +1,20 @@
+{
+  "name": "ask-gemini-scan-vercel-backend",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Lightweight serverless Gemini backend on Vercel for the Ask Gemini AutoScan Chrome extension",
+  "type": "module",
+  "main": "api/index.mjs",
+  "scripts": {
+    "start": "node src/local.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@google/generative-ai": "^0.24.1",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2"
+  }
+}
