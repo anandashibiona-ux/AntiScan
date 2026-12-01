@@ -87,15 +87,20 @@ async function startScan(targetTab) {
     if (runningTabs.has(tab.id)) return;
     runningTabs.add(tab.id);
 
-    // Hide any existing AutoScan overlay before capturing so it never obscures the question.
-    await chrome.tabs.sendMessage(tab.id, { type: "AUTOSCAN_HIDE_FOR_CAPTURE" }).catch(() => {});
-    const screenshot = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "jpeg", quality: 85 });
-    try {
-      await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content.js"] });
-    } catch (e) {
-      throw new Error("Chrome cannot inject AutoScan on this page. Try a normal website; Chrome internal pages and protected pages are blocked.");
+    // Pre-resolve server URL & warm connection while hiding any existing panel before capture.
+    const [serverUrl, hasContentScript] = await Promise.all([
+      getServerUrl(),
+      chrome.tabs.sendMessage(tab.id, { type: "AUTOSCAN_HIDE_FOR_CAPTURE" }).then(() => true, () => false)
+    ]);
+    fetch(`${serverUrl}/health`).catch(() => {});
+    const screenshot = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "jpeg", quality: 60 });
+    if (!hasContentScript) {
+      try {
+        await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content.js"] });
+      } catch (e) {
+        throw new Error("Chrome cannot inject AutoScan on this page. Try a normal website; Chrome internal pages and protected pages are blocked.");
+      }
     }
-    const serverUrl = await getServerUrl();
     await chrome.tabs.sendMessage(tab.id, { type: "AUTOSCAN_START", screenshot, server: serverUrl });
   } catch (error) {
     if (tab?.id) {
@@ -133,7 +138,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       try {
         const tab = sender.tab;
         if (!tab?.id || !tab.windowId) throw new Error("The active tab is unavailable. Press Alt+X again.");
-        const screenshot = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "jpeg", quality: 85 });
+        const screenshot = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "jpeg", quality: 60 });
         sendResponse({ screenshot });
       } catch (e) { sendResponse({ error: e?.message || "Screenshot capture failed." }); }
     })();

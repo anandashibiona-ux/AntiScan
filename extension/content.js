@@ -196,10 +196,8 @@
         screenshot=response?.screenshot;
         if(!screenshot)throw new Error(response?.error||"Could not capture the page. Use Alt+X while the target tab is active.");
       }
-      setStatus("Preparing page context…",true);
-      const domText=extractRelevantDomText();
-      setStatus("Identifying questions…",true);
       setStatus("Generating answer with Gemini…",true);
+      const domText=extractRelevantDomText();
       const data = await chrome.runtime.sendMessage({type:"AUTOSCAN_PROCESS", server:currentServer, image:screenshot, domText, firstOnly:$("#firstOnly").checked});
       if(!data?.ok) throw new Error(data?.error || "Backend request failed.");
       render(data.result);
