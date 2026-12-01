@@ -11,12 +11,13 @@ const DEFAULT_FALLBACK_MODELS = [
   "gemini-3.6-flash",
   "gemini-flash-latest"
 ];
-const MODEL_TIMEOUT_MS = 8000;
-const FAST_RACE_COUNT = 3;
+const MODEL_TIMEOUT_MS = 12000;
+const UNAVAILABLE_MODEL_TTL_MS = 15 * 60 * 1000;
 const IMAGE_DATA_URL_RE = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/;
 
 let cachedKey = "";
 let cachedClient = null;
+const unavailableModels = new Map();
 
 function getRuntimeConfig() {
   const apiKey = (process.env.GEMINI_API_KEY || "").trim();
@@ -47,45 +48,18 @@ function maskApiKey(key) {
   return `${key.slice(0, 4)}••••${key.slice(-4)}`;
 }
 
+function isModelUnavailableError(error) {
+  return /404|not found|no longer available/i.test(String(error?.message || ""));
+}
+
 function isRetryableModelError(error) {
   const msg = String(error?.message || "");
   return /503|service unavailable|high demand|404|not found|no longer available|429|quota|resource exhausted|rate.?limit|timeout|timed out|abort|econnreset|etimedout|fetch failed/i.test(msg);
 }
 
 /**
- * Race candidate Gemini models concurrently and return the first successful response.
- */
-async function raceModels(client, candidates, request) {
-  const controller = new AbortController();
-  try {
-    return await Promise.any(
-      candidates.map(async (candidate) => {
-        try {
-          const candidateModel = client.getGenerativeModel({ model: candidate });
-          return await candidateModel.generateContent(request, {
-            timeout: MODEL_TIMEOUT_MS,
-            signal: controller.signal
-          });
-        } catch (error) {
-          if (!controller.signal.aborted) {
-            console.warn(`Model ${candidate} failed (${String(error?.message || "").split("\n")[0]})`);
-          }
-          throw error;
-        }
-      })
-    );
-  } catch (aggregateError) {
-    const errors = Array.isArray(aggregateError?.errors) ? aggregateError.errors : [aggregateError];
-    const fatalError = errors.find(err => !isRetryableModelError(err));
-    if (fatalError) throw fatalError;
-    throw errors[0] || aggregateError;
-  } finally {
-    controller.abort();
-  }
-}
-
-/**
- * Execute a Gemini generation request across wave1/wave2 model fallbacks.
+ * Execute a Gemini generation request sequentially across candidate models so
+ * results stay deterministic and each scan uses only one request on success.
  */
 async function generateWithFallback(request) {
   const { apiKey, hasValidKey, candidateModels } = getRuntimeConfig();
@@ -95,29 +69,30 @@ async function generateWithFallback(request) {
     throw err;
   }
   const client = getGeminiClient(apiKey);
-  const wave1 = candidateModels.slice(0, FAST_RACE_COUNT);
-  const wave2 = candidateModels.slice(FAST_RACE_COUNT);
+  const now = Date.now();
+  const activeModels = candidateModels.filter((name) => {
+    const blockedUntil = unavailableModels.get(name);
+    if (!blockedUntil) return true;
+    if (now >= blockedUntil) {
+      unavailableModels.delete(name);
+      return true;
+    }
+    return false;
+  });
+  const modelsToTry = activeModels.length ? activeModels : candidateModels;
 
   let lastError;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    if (attempt > 0) {
-      await new Promise(resolve => setTimeout(resolve, 1000));
-    }
-    if (wave1.length > 0) {
-      try {
-        return await raceModels(client, wave1, request);
-      } catch (error) {
-        lastError = error;
-        if (!isRetryableModelError(error)) throw error;
+  for (const candidate of modelsToTry) {
+    try {
+      const candidateModel = client.getGenerativeModel({ model: candidate });
+      return await candidateModel.generateContent(request, { timeout: MODEL_TIMEOUT_MS });
+    } catch (error) {
+      lastError = error;
+      console.warn(`Model ${candidate} failed (${String(error?.message || "").split("\n")[0]})`);
+      if (isModelUnavailableError(error)) {
+        unavailableModels.set(candidate, Date.now() + UNAVAILABLE_MODEL_TTL_MS);
       }
-    }
-    if (wave2.length > 0 && attempt === 0) {
-      try {
-        return await raceModels(client, wave2, request);
-      } catch (error) {
-        lastError = error;
-        if (!isRetryableModelError(error)) throw error;
-      }
+      if (!isRetryableModelError(error)) throw error;
     }
   }
   throw lastError;
@@ -164,12 +139,15 @@ function parseAutoScanQuestions(result, firstOnly) {
     err.statusCode = 502;
     throw err;
   }
-  return parsed.questions.slice(0, firstOnly ? 1 : 20).map(q => ({
-    question: String(q?.question || "Question not clearly detected").slice(0, 3000),
-    options: Array.isArray(q?.options) ? q.options.slice(0, 12).map(o => String(o).slice(0, 500)) : [],
-    answer: String(q?.answer || "No reliable answer returned.").slice(0, 4000),
-    explanation: String(q?.explanation || "").slice(0, 4000)
-  }));
+  return parsed.questions.slice(0, firstOnly ? 1 : 20).map(q => {
+    const rawAnswer = Array.isArray(q?.answer) ? q.answer.join("\n") : q?.answer;
+    return {
+      question: String(q?.question || "Question not clearly detected").slice(0, 3000),
+      options: Array.isArray(q?.options) ? q.options.slice(0, 12).map(o => String(o).slice(0, 500)) : [],
+      answer: String(rawAnswer || "No reliable answer returned.").slice(0, 4000),
+      explanation: String(q?.explanation || "").slice(0, 4000)
+    };
+  });
 }
 
 function mapGeminiError(error, defaultMessage) {
@@ -306,24 +284,28 @@ app.post("/api/autoscan", async (req, res) => {
     const baseRules = [
       "You are Ask Gemini AutoScan, a careful study assistant.",
       "Use only visible questions, answer options, ordering steps, and any visible code editors or reference panes on screen (plus `VISIBLE_OR_DOM_CODE`, or `PREVIOUS_QUIZ_CODE` ONLY when a question asks about 'the provided implementation/code' and none is currently visible); ignore navigation, ads, unrelated paragraphs, browser UI, and page boilerplate.",
-      "Preserve the original question order. If firstOnly is true, return only the first question.",
+      "Preserve the original question order.",
       "Do not guess missing or unreadable text; say when something is unclear.",
-      "In `explanation`, trace operations, arithmetic, code execution, or math step-by-step carefully BEFORE writing `answer`, and double-check counts and signs.",
+      "In `explanation`, for every MCQ/multi-select question you MUST write a brief True/False verdict for EACH option in order (e.g. '1: True (...); 2: True (...); 3: False (...); 4: False (...)') after checking the question, code, and screenshot, and trace operations, arithmetic, code execution, or math step-by-step carefully BEFORE writing `answer`, double-checking counts and signs.",
       "Question-type formatting rules for `answer`:",
-      "- Single-choice MCQ: give the correct option letter/number and its text.",
-      "- Multi-select ('Select all that apply' / checkboxes): list ALL correct options clearly (one per line).",
+      "- Single-choice MCQ (round radio buttons): give the correct option letter/number and its text.",
+      "- Multi-select ('Select all that apply' or square checkboxes, even if not explicitly stated, or when multiple options are valid): ignore any currently checked/selected box on screen and list EVERY option marked True in `explanation` (one per line).",
       "- Ordering / Arrange / Drag-and-Drop steps: return the COMPLETE ordered sequence from step 1 to the last step (numbered 1, 2, 3...) with the exact step text.",
       "- Short answer / fill-in-the-blank: give the exact concise answer.",
       "For each question provide `question`, `options` (array of strings), `explanation` (brief step-by-step verification), and `answer` (string).",
       'Return valid JSON only, matching this exact schema: {"questions":[{"question":"...","options":["..."],"explanation":"...","answer":"..."}]}. If no question is detected, return {"questions":[]}.'
     ].join(" ");
 
+    const firstOnlyInstruction = firstOnly
+      ? "QUESTION_SCOPE: If multiple separate questions are visible on screen, return only the first question object in the `questions` array. Never limit a multi-select question to one option — still evaluate every option and list ALL correct options in `answer`."
+      : "";
+
     const cloudPrompt = [
       baseRules,
       "Read the visible questions, options, ordering steps, and any diagrams, trees, charts, code panes, or figures from the screenshot and accessible webpage text.",
-      `firstOnly: ${firstOnly}`,
+      firstOnlyInstruction,
       `ACCESSIBLE_DOM_TEXT (supporting text; use the screenshot for diagrams, figures, and visual layout):\n${domText}`
-    ].join("\n");
+    ].filter(Boolean).join("\n");
 
     const request = {
       contents: [{
