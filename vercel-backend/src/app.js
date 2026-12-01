@@ -2,16 +2,14 @@ import express from "express";
 import cors from "cors";
 import { GoogleGenerativeAI } from "@google/generative-ai";
 
-const DEFAULT_MODEL = "gemini-3.5-flash-lite";
+const DEFAULT_MODEL = "gemini-flash-lite-latest";
 const DEFAULT_FALLBACK_MODELS = [
-  "gemini-3.5-flash-lite",
-  "gemini-3.1-flash-lite",
   "gemini-flash-lite-latest",
-  "gemini-3-flash-preview",
-  "gemini-3.6-flash",
-  "gemini-flash-latest"
+  "gemini-3.5-flash-lite",
+  "gemini-3.1-flash-lite-preview",
+  "gemini-3-flash-preview"
 ];
-const MODEL_TIMEOUT_MS = 12000;
+const MODEL_TIMEOUT_MS = 7000;
 const UNAVAILABLE_MODEL_TTL_MS = 15 * 60 * 1000;
 const IMAGE_DATA_URL_RE = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/;
 
@@ -286,14 +284,14 @@ app.post("/api/autoscan", async (req, res) => {
       "Use only visible questions, answer options, ordering steps, and any visible code editors or reference panes on screen (plus `VISIBLE_OR_DOM_CODE`, or `PREVIOUS_QUIZ_CODE` ONLY when a question asks about 'the provided implementation/code' and none is currently visible); ignore navigation, ads, unrelated paragraphs, browser UI, and page boilerplate.",
       "Preserve the original question order.",
       "Do not guess missing or unreadable text; say when something is unclear.",
-      "In `explanation`, for every MCQ/multi-select question you MUST write a brief True/False verdict for EACH option in order (e.g. '1: True (...); 2: True (...); 3: False (...); 4: False (...)') after checking the question, code, and screenshot, and trace operations, arithmetic, code execution, or math step-by-step carefully BEFORE writing `answer`, double-checking counts and signs.",
+      "In `explanation`, trace any code line-by-line (checking every `if` condition and branch) or math step-by-step, then give a concise T/F verdict for each option BEFORE writing `answer`.",
       "Question-type formatting rules for `answer`:",
       "- Single-choice MCQ (round radio buttons): give the correct option letter/number and its text.",
-      "- Multi-select ('Select all that apply' or square checkboxes, even if not explicitly stated, or when multiple options are valid): ignore any currently checked/selected box on screen and list EVERY option marked True in `explanation` (one per line).",
+      "- Multi-select ('Select all that apply' or square checkboxes, even if not explicitly stated, or when multiple options are valid): ignore any currently checked/selected box on screen and copy EVERY option marked T/True in `explanation` into `answer` (one per line).",
       "- Ordering / Arrange / Drag-and-Drop steps: return the COMPLETE ordered sequence from step 1 to the last step (numbered 1, 2, 3...) with the exact step text.",
       "- Short answer / fill-in-the-blank: give the exact concise answer.",
-      "For each question provide `question`, `options` (array of strings), `explanation` (brief step-by-step verification), and `answer` (string).",
-      'Return valid JSON only, matching this exact schema: {"questions":[{"question":"...","options":["..."],"explanation":"...","answer":"..."}]}. If no question is detected, return {"questions":[]}.'
+      "For each question provide `question`, `options` (array of strings), `explanation` (concise verification), and `answer` (string).",
+      'Return compact single-line JSON only (no indentation or pretty-printing), matching this exact schema: {"questions":[{"question":"...","options":["..."],"explanation":"...","answer":"..."}]}. If no question is detected, return {"questions":[]}.'
     ].join(" ");
 
     const firstOnlyInstruction = firstOnly
@@ -315,7 +313,7 @@ app.post("/api/autoscan", async (req, res) => {
           { inlineData: { mimeType: parsedImage.mimeType, data: parsedImage.base64Data } }
         ]
       }],
-      generationConfig: { responseMimeType: "application/json", temperature: 0 }
+      generationConfig: { responseMimeType: "application/json", temperature: 0, maxOutputTokens: 1024 }
     };
 
     let questions;
