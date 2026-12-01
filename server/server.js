@@ -46,8 +46,13 @@ const DEFAULT_FALLBACK_MODELS = [
   "gemini-3.6-flash",
   "gemini-flash-latest"
 ];
-const MODEL_TIMEOUT_MS = 8000;
-const FAST_RACE_COUNT = 3;
+const MODEL_TIMEOUT_MS = 12000;
+const UNAVAILABLE_MODEL_TTL_MS = 15 * 60 * 1000;
+const unavailableModels = new Map();
+
+function isModelUnavailableError(error) {
+  return /404|not found|no longer available/i.test(String(error?.message || ""));
+}
 
 function isRetryableModelError(error) {
   const msg = String(error?.message || "");
@@ -80,63 +85,35 @@ function persistEnvUpdates(updates) {
   fs.writeFileSync(envPath, normalized, "utf8");
 }
 
-async function raceModels(candidates, request) {
-  const controller = new AbortController();
-  try {
-    return await Promise.any(
-      candidates.map(async (candidate) => {
-        try {
-          const candidateModel = genAI.getGenerativeModel({ model: candidate });
-          return await candidateModel.generateContent(request, {
-            timeout: MODEL_TIMEOUT_MS,
-            signal: controller.signal
-          });
-        } catch (error) {
-          if (!controller.signal.aborted) {
-            console.warn(`Model ${candidate} failed (${String(error?.message || "").split("\n")[0]})`);
-          }
-          throw error;
-        }
-      })
-    );
-  } catch (aggregateError) {
-    const errors = Array.isArray(aggregateError?.errors) ? aggregateError.errors : [aggregateError];
-    const fatalError = errors.find(err => !isRetryableModelError(err));
-    if (fatalError) throw fatalError;
-    throw errors[0] || aggregateError;
-  } finally {
-    controller.abort();
-  }
-}
-
 async function generateWithFallback(request) {
   if (!genAI) {
     throw new Error("Missing GEMINI_API_KEY in server environment variables.");
   }
   const candidates = getCandidateModels();
-  const wave1 = candidates.slice(0, FAST_RACE_COUNT);
-  const wave2 = candidates.slice(FAST_RACE_COUNT);
+  const now = Date.now();
+  const activeModels = candidates.filter((name) => {
+    const blockedUntil = unavailableModels.get(name);
+    if (!blockedUntil) return true;
+    if (now >= blockedUntil) {
+      unavailableModels.delete(name);
+      return true;
+    }
+    return false;
+  });
+  const modelsToTry = activeModels.length ? activeModels : candidates;
 
   let lastError;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    if (attempt > 0) {
-      await new Promise(resolve => setTimeout(resolve, 1000));
-    }
-    if (wave1.length > 0) {
-      try {
-        return await raceModels(wave1, request);
-      } catch (error) {
-        lastError = error;
-        if (!isRetryableModelError(error)) throw error;
+  for (const candidate of modelsToTry) {
+    try {
+      const candidateModel = genAI.getGenerativeModel({ model: candidate });
+      return await candidateModel.generateContent(request, { timeout: MODEL_TIMEOUT_MS });
+    } catch (error) {
+      lastError = error;
+      console.warn(`Model ${candidate} failed (${String(error?.message || "").split("\n")[0]})`);
+      if (isModelUnavailableError(error)) {
+        unavailableModels.set(candidate, Date.now() + UNAVAILABLE_MODEL_TTL_MS);
       }
-    }
-    if (wave2.length > 0 && attempt === 0) {
-      try {
-        return await raceModels(wave2, request);
-      } catch (error) {
-        lastError = error;
-        if (!isRetryableModelError(error)) throw error;
-      }
+      if (!isRetryableModelError(error)) throw error;
     }
   }
   throw lastError;
@@ -314,12 +291,15 @@ app.post("/api/autoscan", async (req, res) => {
         err.statusCode = 502;
         throw err;
       }
-      return parsed.questions.slice(0, req.body?.firstOnly ? 1 : 20).map(q => ({
-        question: String(q?.question || "Question not clearly detected").slice(0, 3000),
-        options: Array.isArray(q?.options) ? q.options.slice(0, 12).map(o => String(o).slice(0, 500)) : [],
-        answer: String(q?.answer || "No reliable answer returned.").slice(0, 4000),
-        explanation: String(q?.explanation || "").slice(0, 4000)
-      }));
+      return parsed.questions.slice(0, req.body?.firstOnly ? 1 : 20).map(q => {
+        const rawAnswer = Array.isArray(q?.answer) ? q.answer.join("\n") : q?.answer;
+        return {
+          question: String(q?.question || "Question not clearly detected").slice(0, 3000),
+          options: Array.isArray(q?.options) ? q.options.slice(0, 12).map(o => String(o).slice(0, 500)) : [],
+          answer: String(rawAnswer || "No reliable answer returned.").slice(0, 4000),
+          explanation: String(q?.explanation || "").slice(0, 4000)
+        };
+      });
     };
 
     const generateParsedQuestions = async (request) => {
@@ -333,24 +313,34 @@ app.post("/api/autoscan", async (req, res) => {
       }
     };
 
+    const firstOnly = Boolean(req.body?.firstOnly);
     const baseRules = [
       "You are Ask Gemini AutoScan, a careful study assistant.",
       "Use only visible questions, answer options, ordering steps, and any visible code editors or reference panes on screen (plus `VISIBLE_OR_DOM_CODE`, or `PREVIOUS_QUIZ_CODE` ONLY when a question asks about 'the provided implementation/code' and none is currently visible); ignore navigation, ads, unrelated paragraphs, browser UI, and page boilerplate.",
-      "Preserve the original question order. If firstOnly is true, return only the first question.",
+      "Preserve the original question order.",
       "Do not guess missing or unreadable text; say when something is unclear.",
-      "In `explanation`, trace operations, arithmetic, code execution, or math step-by-step carefully BEFORE writing `answer`, and double-check counts and signs.",
+      "In `explanation`, for every MCQ/multi-select question you MUST write a brief True/False verdict for EACH option in order (e.g. '1: True (...); 2: True (...); 3: False (...); 4: False (...)') after checking the question, code, and screenshot, and trace operations, arithmetic, code execution, or math step-by-step carefully BEFORE writing `answer`, double-checking counts and signs.",
       "Question-type formatting rules for `answer`:",
-      "- Single-choice MCQ: give the correct option letter/number and its text.",
-      "- Multi-select ('Select all that apply' / checkboxes): list ALL correct options clearly (one per line).",
+      "- Single-choice MCQ (round radio buttons): give the correct option letter/number and its text.",
+      "- Multi-select ('Select all that apply' or square checkboxes, even if not explicitly stated, or when multiple options are valid): ignore any currently checked/selected box on screen and list EVERY option marked True in `explanation` (one per line).",
       "- Ordering / Arrange / Drag-and-Drop steps: return the COMPLETE ordered sequence from step 1 to the last step (numbered 1, 2, 3...) with the exact step text.",
       "- Short answer / fill-in-the-blank: give the exact concise answer.",
       "For each question provide `question`, `options` (array of strings), `explanation` (brief step-by-step verification), and `answer` (string).",
       'Return valid JSON only, matching this exact schema: {"questions":[{"question":"...","options":["..."],"explanation":"...","answer":"..."}]}. If no question is detected, return {"questions":[]}.'
     ].join(" ");
 
+    const firstOnlyInstruction = firstOnly
+      ? "QUESTION_SCOPE: If multiple separate questions are visible on screen, return only the first question object in the `questions` array. Never limit a multi-select question to one option — still evaluate every option and list ALL correct options in `answer`."
+      : "";
+
     let questions = [];
     if (isVercel) {
-      const cloudPrompt = `${baseRules}\nRead the visible questions, options, ordering steps, and any diagrams, trees, charts, code panes, or figures from the screenshot and accessible webpage text.\nfirstOnly: ${Boolean(req.body?.firstOnly)}\nACCESSIBLE_DOM_TEXT (supporting text; use the screenshot for diagrams, figures, and visual layout):\n${domText}`;
+      const cloudPrompt = [
+        baseRules,
+        "Read the visible questions, options, ordering steps, and any diagrams, trees, charts, code panes, or figures from the screenshot and accessible webpage text.",
+        firstOnlyInstruction,
+        `ACCESSIBLE_DOM_TEXT (supporting text; use the screenshot for diagrams, figures, and visual layout):\n${domText}`
+      ].filter(Boolean).join("\n");
       questions = await generateParsedQuestions({
         contents: [{
           role: "user",
@@ -362,7 +352,13 @@ app.post("/api/autoscan", async (req, res) => {
         generationConfig: { responseMimeType: "application/json", temperature: 0 }
       });
     } else if (ocrText || domText) {
-      const textPrompt = `${baseRules}\nExtract the visible questions from the supplied OCR and optional accessible webpage text.\nfirstOnly: ${Boolean(req.body?.firstOnly)}\nOCR_TEXT:\n${ocrText}\nACCESSIBLE_DOM_TEXT (secondary evidence; prefer visible question context):\n${domText}`;
+      const textPrompt = [
+        baseRules,
+        "Extract the visible questions from the supplied OCR and optional accessible webpage text.",
+        firstOnlyInstruction,
+        `OCR_TEXT:\n${ocrText}`,
+        `ACCESSIBLE_DOM_TEXT (secondary evidence; prefer visible question context):\n${domText}`
+      ].filter(Boolean).join("\n");
       questions = await generateParsedQuestions({
         contents: [{ role: "user", parts: [{ text: textPrompt }] }],
         generationConfig: { responseMimeType: "application/json", temperature: 0 }
