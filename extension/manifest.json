@@ -24,15 +24,26 @@
     },
     "toggle-visibility": {
       "suggested_key": {
-        "default": "Ctrl+Shift+Q"
+        "default": "Alt+S"
       },
       "description": "Toggle question and multiple-choice option visibility"
     }
   },
   "host_permissions": [
-    "http://127.0.0.1/*",
-    "http://localhost/*",
-    "https://*/*"
+    "<all_urls>"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://*/*",
+        "http://127.0.0.1/*",
+        "http://localhost/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
   ],
   "content_security_policy": {
     "extension_pages": "script-src 'self'; object-src 'self';"

@@ -1,5 +1,14 @@
-const DEFAULT_SERVER = "https://scan-lime.vercel.app";
+const DEFAULT_SERVER = "https://anti-scan-omega.vercel.app";
+const RETIRED_SERVERS = new Set(["https://scan-lime.vercel.app"]);
 const runningTabs = new Set();
+const lastTriggerAt = { scan: 0, toggle: 0 };
+
+function shouldRunTrigger(kind) {
+  const now = Date.now();
+  if (now - lastTriggerAt[kind] < 500) return false;
+  lastTriggerAt[kind] = now;
+  return true;
+}
 
 function normalizeServerUrl(raw) {
   const input = typeof raw === "string" ? raw.trim() : "";
@@ -32,7 +41,12 @@ async function fetchServerStatus(serverUrl) {
 async function getServerUrl() {
   try {
     const stored = await chrome.storage.local.get(["serverUrl"]);
-    return normalizeServerUrl(stored?.serverUrl || DEFAULT_SERVER);
+    const raw = typeof stored?.serverUrl === "string" ? stored.serverUrl.trim().replace(/\/+$/, "") : "";
+    if (!raw || RETIRED_SERVERS.has(raw)) {
+      await chrome.storage.local.set({ serverUrl: DEFAULT_SERVER }).catch(() => {});
+      return DEFAULT_SERVER;
+    }
+    return normalizeServerUrl(raw);
   } catch {
     return DEFAULT_SERVER;
   }
@@ -45,10 +59,10 @@ async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 8000) {
   return data;
 }
 
-async function toggleAutoScanPanel() {
-  let tab;
+async function toggleAutoScanPanel(targetTab) {
+  let tab = targetTab;
   try {
-    [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab?.id) [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
     if (!tab?.id) throw new Error("No active webpage was found.");
     await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content.js"] });
     await chrome.tabs.sendMessage(tab.id, { type: "AUTOSCAN_TOGGLE_VISIBILITY" });
@@ -62,11 +76,13 @@ async function toggleAutoScanPanel() {
   }
 }
 
-async function startScan() {
-  let tab;
+async function startScan(targetTab) {
+  let tab = targetTab;
   try {
-    const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
-    tab = active;
+    if (!tab?.id || !tab.windowId) {
+      const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      tab = active;
+    }
     if (!tab?.id || !tab.windowId) throw new Error("No active webpage was found.");
     if (runningTabs.has(tab.id)) return;
     runningTabs.add(tab.id);
@@ -94,12 +110,24 @@ async function startScan() {
 }
 
 chrome.commands.onCommand.addListener((command) => {
-  if (command === "scan-question") void startScan();
-  if (command === "toggle-visibility") void toggleAutoScanPanel();
+  if (command === "scan-question" && shouldRunTrigger("scan")) void startScan();
+  if (command === "toggle-visibility" && shouldRunTrigger("toggle")) void toggleAutoScanPanel();
 });
-chrome.action.onClicked.addListener(() => void startScan());
+chrome.action.onClicked.addListener(() => {
+  if (shouldRunTrigger("scan")) void startScan();
+});
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type === "AUTOSCAN_KEY_SCAN") {
+    if (shouldRunTrigger("scan")) void startScan(sender?.tab);
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (message?.type === "AUTOSCAN_KEY_TOGGLE") {
+    if (shouldRunTrigger("toggle")) void toggleAutoScanPanel(sender?.tab);
+    sendResponse({ ok: true });
+    return false;
+  }
   if (message?.type === "AUTOSCAN_RECAPTURE") {
     (async () => {
       try {

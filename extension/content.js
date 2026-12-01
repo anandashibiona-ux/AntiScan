@@ -1,7 +1,7 @@
 (() => {
   if (window.__askGeminiAutoScanInstalled) return;
   window.__askGeminiAutoScanInstalled = true;
-  let host, shadow, currentServer = "https://scan-lime.vercel.app", loadedModel = "", supportsSettingsApi = true, busy = false, minimized = false, panelHidden = false, settingsOpen = false;
+  let host, shadow, currentServer = "https://anti-scan-omega.vercel.app", loadedModel = "", supportsSettingsApi = true, busy = false, minimized = false, panelHidden = false, settingsOpen = false;
   const $ = (s) => shadow.querySelector(s);
 
   function ensurePanel() {
@@ -15,7 +15,7 @@
       *{box-sizing:border-box} .panel{font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif;color:#18202b;background:rgba(255,255,255,.16);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);width:min(390px,calc(100vw - 24px));max-height:min(76vh,680px);border:1px solid rgba(219,225,232,.72);border-radius:16px;box-shadow:0 14px 44px #0003;display:flex;flex-direction:column;overflow:hidden}
       .head{display:flex;align-items:center;gap:9px;padding:12px 13px;background:rgba(247,249,252,.12);border-bottom:1px solid rgba(231,235,240,.6);cursor:move;user-select:none}.brand{font-weight:750;flex:1;font-size:14px}.btn{border:0;border-radius:8px;padding:7px 10px;background:#edf1f6;color:#202938;cursor:pointer;font:inherit}.btn.primary{background:#2563eb;color:white}.btn:disabled{opacity:.55;cursor:wait}.body{padding:13px;overflow:auto;overscroll-behavior:contain}.status{display:flex;gap:8px;align-items:center;color:#596579;font-size:12px;margin-bottom:12px}.dot{width:8px;height:8px;border-radius:50%;background:#2563eb;flex-shrink:0}.dot.ok{background:#16a34a}.dot.bad{background:#dc2626}.spin{border:2px solid #dbeafe;border-top-color:#2563eb;animation:spin .8s linear infinite}@keyframes spin{to{transform:rotate(360deg)}} h4{margin:12px 0 5px;font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:#647084} .text{white-space:pre-wrap;overflow-wrap:anywhere}.answer{background:rgba(244,247,255,.22);border:1px solid rgba(219,229,255,.7);padding:10px;border-radius:10px;white-space:pre-wrap;overflow-wrap:anywhere}.q{font-weight:650}.opts{margin:6px 0;padding-left:22px}.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}.error{background:rgba(255,241,240,.30);color:#8f211b;border:1px solid rgba(255,209,204,.8);border-radius:9px;padding:10px;white-space:pre-wrap}.hidden{display:none!important}.collapsed .body{display:none}.footRow{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:11px;color:#748094;margin-top:12px}.linkBtn{border:0;background:none;padding:2px 4px;color:#2563eb;font:inherit;font-size:11px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:4px;border-radius:6px}.linkBtn:hover{background:rgba(37,99,235,.08)}
       .cfgHead{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}.cfgTitle{font-weight:700;font-size:13px;color:#18202b}.field{margin-bottom:10px}.field label{display:block;font-size:11px;font-weight:650;color:#596579;margin-bottom:4px}.row{display:flex;gap:6px;align-items:center}.inp{width:100%;border:1px solid rgba(185,196,210,.9);background:rgba(255,255,255,.78);color:#18202b;border-radius:8px;padding:7px 9px;font:inherit;font-size:12px}.inp:focus{outline:2px solid rgba(37,99,235,.35);border-color:#2563eb}.hint{font-size:11px;color:#647084;margin-top:3px}.msg{font-size:12px;border-radius:8px;padding:8px 10px;margin-top:8px}.msg.ok{background:rgba(240,253,244,.8);color:#166534;border:1px solid rgba(187,247,208,.9)}.msg.err{background:rgba(255,241,240,.8);color:#8f211b;border:1px solid rgba(255,209,204,.9)}@media(max-width:440px){.panel{width:calc(100vw - 24px);max-height:70vh}}
-    </style><section class="panel"><header class="head"><span aria-hidden="true">✦</span><span class="brand">Ask Gemini AutoScan</span><button class="btn" id="min" title="Minimize">−</button><button class="btn" id="close" title="Close">×</button></header><div class="body"><div id="scanView"><div class="status"><span class="dot" id="dot"></span><span id="status">Ready to scan</span></div><div id="results"></div><div id="err" class="error hidden"></div><label style="display:flex;gap:7px;align-items:center;margin-top:12px;font-size:12px;color:#596579"><input id="firstOnly" type="checkbox"> Answer only the first detected question</label><div class="actions"><button class="btn primary" id="copy">Copy Answer</button><button class="btn" id="again">Scan Again</button><button class="btn primary hidden" id="retry">Retry</button></div></div><div id="settingsView" class="hidden"><div class="cfgHead"><span class="cfgTitle">Server Settings</span><button class="btn" id="cfgBack" type="button">← Back</button></div><div class="status" style="margin-bottom:10px"><span class="dot" id="cfgDot"></span><span id="cfgStatus">Checking server…</span></div><div class="field"><label for="cfgUrl">Backend Server URL (Local or Cloud)</label><div class="row"><input class="inp" id="cfgUrl" type="url" placeholder="https://scan-lime.vercel.app"><button class="btn" id="cfgTest" type="button">Test</button></div></div><div class="field"><label for="cfgModel">Gemini Model</label><input class="inp" id="cfgModel" type="text" list="cfgModels" placeholder="gemini-3.6-flash"><datalist id="cfgModels"><option value="gemini-3.6-flash"></option><option value="gemini-3.8-flash"></option><option value="gemini-flash-lite-latest"></option><option value="gemini-2.5-pro"></option></datalist></div><div class="field"><label for="cfgKey">Gemini API Key (optional update)</label><input class="inp" id="cfgKey" type="password" placeholder="Leave blank to keep existing key" autocomplete="off"><div class="hint" id="cfgKeyHint">Stored only on your local server (.env)</div></div><div class="actions"><button class="btn primary" id="cfgSave" type="button">Save Settings</button><button class="btn" id="cfgReset" type="button">Reset URL</button></div><div id="cfgMsg" class="msg hidden"></div></div><div class="footRow"><span>Screen processed safely.</span><button class="linkBtn" id="settingsBtn" type="button" title="Configure local server, model, and API key">⚙ Server Settings</button></div></div></section>`;
+    </style><section class="panel"><header class="head"><span aria-hidden="true">✦</span><span class="brand">Ask Gemini AutoScan</span><button class="btn" id="min" title="Minimize">−</button><button class="btn" id="close" title="Close">×</button></header><div class="body"><div id="scanView"><div class="status"><span class="dot" id="dot"></span><span id="status">Ready to scan</span></div><div id="results"></div><div id="err" class="error hidden"></div><label style="display:flex;gap:7px;align-items:center;margin-top:12px;font-size:12px;color:#596579"><input id="firstOnly" type="checkbox"> Answer only the first detected question</label><div class="actions"><button class="btn primary" id="copy">Copy Answer</button><button class="btn" id="again">Scan Again</button><button class="btn primary hidden" id="retry">Retry</button></div></div><div id="settingsView" class="hidden"><div class="cfgHead"><span class="cfgTitle">Server Settings</span><button class="btn" id="cfgBack" type="button">← Back</button></div><div class="status" style="margin-bottom:10px"><span class="dot" id="cfgDot"></span><span id="cfgStatus">Checking server…</span></div><div class="field"><label for="cfgUrl">Backend Server URL (Local or Cloud)</label><div class="row"><input class="inp" id="cfgUrl" type="url" placeholder="https://anti-scan-omega.vercel.app"><button class="btn" id="cfgTest" type="button">Test</button></div></div><div class="field"><label for="cfgModel">Gemini Model</label><input class="inp" id="cfgModel" type="text" list="cfgModels" placeholder="gemini-3.5-flash-lite"><datalist id="cfgModels"><option value="gemini-3.5-flash-lite"></option><option value="gemini-flash-lite-latest"></option><option value="gemini-3.6-flash"></option><option value="gemini-3.8-flash"></option></datalist></div><div class="field"><label for="cfgKey">Gemini API Key (optional update)</label><input class="inp" id="cfgKey" type="password" placeholder="Leave blank to keep existing key" autocomplete="off"><div class="hint" id="cfgKeyHint">Managed by your cloud Vercel server</div></div><div class="actions"><button class="btn primary" id="cfgSave" type="button">Save Settings</button><button class="btn" id="cfgReset" type="button">Reset URL</button></div><div id="cfgMsg" class="msg hidden"></div></div><div class="footRow"><span>Screen processed safely.</span><button class="linkBtn" id="settingsBtn" type="button" title="Configure local server, model, and API key">⚙ Server Settings</button></div></div></section>`;
     document.documentElement.appendChild(host);
     $("#close").addEventListener("click", () => { host.remove(); host = null; settingsOpen = false; panelHidden = true; });
     $("#min").addEventListener("click", () => { minimized = !minimized; $(".panel").classList.toggle("collapsed", minimized); $("#min").textContent = minimized ? "□" : "−"; });
@@ -26,7 +26,7 @@
     $("#cfgBack").addEventListener("click", () => toggleSettings(false));
     $("#cfgTest").addEventListener("click", () => testServerConnection());
     $("#cfgSave").addEventListener("click", () => saveServerSettings());
-    $("#cfgReset").addEventListener("click", () => { $("#cfgUrl").value = "https://scan-lime.vercel.app"; void saveServerSettings(); });
+    $("#cfgReset").addEventListener("click", () => { $("#cfgUrl").value = "https://anti-scan-omega.vercel.app"; void saveServerSettings(); });
     $("#cfgUrl").addEventListener("input", () => {
       const val = $("#cfgUrl").value.trim();
       if (val.startsWith("http://127.0.0.1") || val.startsWith("http://localhost")) {
@@ -152,7 +152,7 @@
     }
   }
 
-  // Ctrl+Shift+Q hides/shows only the extension's own host element.
+  // Alt+S hides/shows only the extension's own host element.
   // It never changes visibility or styles of the webpage or its MCQ content.
   function togglePanelVisibility() {
     if (!host?.isConnected) {
@@ -172,7 +172,7 @@
     const qs=Array.isArray(data.questions)?data.questions: [{question:data.extractedText||"Detected text",options:[],answer:data.answer||"No answer returned.",explanation:""}];
     qs.forEach((q,i)=>{ const block=el("section"); if(qs.length>1) block.append(el("h4",null,`Question ${i+1}`)); block.append(el("div","q",q.question||"Question not detected"));
       if(Array.isArray(q.options)&&q.options.length){const list=el("ol","opts"); q.options.forEach(o=>list.append(el("li",null,String(o)))); block.append(list);}
-      block.append(el("h4",null,"Gemini answer"),el("div","answer",q.answer||"No answer returned.")); if(q.explanation)block.append(el("h4",null,"Explanation"),el("div","text",q.explanation)); root.append(block);
+      block.append(el("h4",null,"Gemini answer"),el("div","answer",q.answer||"No answer returned.")); root.append(block);
     });
     $("#status").textContent=`Answer ready · ${qs.length} question${qs.length===1?"":"s"}`; $("#dot").classList.remove("spin"); $("#err").classList.add("hidden"); $("#retry").classList.add("hidden"); $("#again").disabled=false; busy=false;
   }
@@ -196,14 +196,14 @@
         screenshot=response?.screenshot;
         if(!screenshot)throw new Error(response?.error||"Could not capture the page. Use Alt+X while the target tab is active.");
       }
-      setStatus("Extracting text locally…",true);
+      setStatus("Preparing page context…",true);
       const domText=extractRelevantDomText();
       setStatus("Identifying questions…",true);
       setStatus("Generating answer with Gemini…",true);
       const data = await chrome.runtime.sendMessage({type:"AUTOSCAN_PROCESS", server:currentServer, image:screenshot, domText, firstOnly:$("#firstOnly").checked});
       if(!data?.ok) throw new Error(data?.error || "Backend request failed.");
       render(data.result);
-    } catch(e) { showError(e.name==="AbortError"?"Request timed out after 90 seconds. Check the server and retry.":(e.message.includes("Failed to fetch")?`Cannot reach backend at ${currentServer}. Check Server Settings or start the local server, then retry.`:e.message||"Unexpected scan error.")); }
+    } catch(e) { showError(e.name==="AbortError"?"Request timed out after 90 seconds. Check the server and retry.":(e.message.includes("Failed to fetch")?`Cannot reach backend at ${currentServer}. Check Server Settings or start the local server, then retry.`:e.message||"Unexpected scan error.")); } finally { busy=false; if(host?.isConnected) $("#again").disabled=false; }
   }
   function extractCodeContext() {
     try {
@@ -263,11 +263,34 @@
           if (lines.length >= 120) break;
         }
       }
+      let checkboxes = [...document.querySelectorAll("input[type=checkbox], [role=checkbox], [aria-checked]")]
+        .filter(el => !el.closest("#ask-gemini-autoscan-host") && !el.matches('[role="radio"], input[type="radio"]'));
+      if (checkboxes.length < 2) {
+        checkboxes = [...document.querySelectorAll("[class*=checkbox i]")]
+          .filter(el => !el.closest("#ask-gemini-autoscan-host") && !el.matches('[role="radio"], input[type="radio"], [class*=radio i]') && !el.querySelector("[class*=checkbox i]"));
+      }
+      if (checkboxes.length >= 2) {
+        lines.unshift("QUESTION_UI_HINT: Multi-select checkboxes detected (Select all that apply — evaluate EVERY option independently and list ALL correct options).");
+      }
       const codeSection = extractCodeContext();
       if (codeSection) lines.push(codeSection);
       return lines.join("\n").slice(0, 12000);
     } catch { return ""; }
   }
+  window.addEventListener("keydown", (event) => {
+    if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.repeat) return;
+    if (!chrome.runtime?.id) return;
+    if (event.code === "KeyX") {
+      event.preventDefault();
+      event.stopPropagation();
+      chrome.runtime.sendMessage({ type: "AUTOSCAN_KEY_SCAN" }).catch(() => {});
+    } else if (event.code === "KeyS") {
+      event.preventDefault();
+      event.stopPropagation();
+      chrome.runtime.sendMessage({ type: "AUTOSCAN_KEY_TOGGLE" }).catch(() => {});
+    }
+  }, true);
+
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if(msg?.type==="AUTOSCAN_HIDE_FOR_CAPTURE"){ if(host?.isConnected){ host.style.display="none"; waitForPaint().then(()=>sendResponse({ok:true})); return true; } sendResponse({ok:true}); }
     if(msg?.type==="AUTOSCAN_START"){ currentServer=msg.server||currentServer; void requestScan(msg.screenshot); }
