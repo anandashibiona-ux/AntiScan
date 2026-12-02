@@ -15,7 +15,7 @@ const app = express();
 const isVercel = Boolean(process.env.VERCEL);
 const port = Number(process.env.PORT || 3037);
 let currentApiKey = (process.env.GEMINI_API_KEY || "").trim();
-let currentModelName = (process.env.GEMINI_MODEL || "gemini-2.5-flash").trim() || "gemini-2.5-flash";
+let currentModelName = (process.env.GEMINI_MODEL || "gemini-3.8-flash").trim() || "gemini-3.8-flash";
 
 if ((!currentApiKey || currentApiKey.includes("PASTE_YOUR")) && !isVercel) {
   console.error("Missing GEMINI_API_KEY. Copy .env.example to .env and add your key.");
@@ -39,10 +39,11 @@ async function runLocalOcr(imageBuffer) {
   return (data.text || "").trim();
 }
 const DEFAULT_FALLBACK_MODELS = [
-  "gemini-2.5-flash",
+  "gemini-3.8-flash",
   "gemini-flash-latest",
-  "gemini-3-flash-preview",
-  "gemini-2.5-flash-lite"
+  "gemini-3.5-flash-lite",
+  "gemini-flash-lite-latest",
+  "gemini-3-flash-preview"
 ];
 const MODEL_TIMEOUT_MS = 12000;
 const UNAVAILABLE_MODEL_TTL_MS = 15 * 60 * 1000;
@@ -53,38 +54,16 @@ function isModelUnavailableError(error) {
   return /404|not found|no longer available/i.test(String(error?.message || ""));
 }
 
-function isThinkingConfigError(error) {
-  const msg = String(error?.message || "");
-  return /400|invalid.?argument/i.test(msg) && /thinking/i.test(msg);
-}
-
 function isRetryableModelError(error) {
   const msg = String(error?.message || "");
-  return /503|service unavailable|high demand|404|not found|no longer available|429|quota|resource exhausted|rate.?limit|timeout|timed out|abort|econnreset|etimedout|fetch failed/i.test(msg);
+  if (/api key|unauthenticated|permission denied|401|403/i.test(msg)) return false;
+  return /503|service unavailable|high demand|404|not found|no longer available|429|quota|resource exhausted|rate.?limit|400|invalid.?argument|not supported|timeout|timed out|abort|econnreset|etimedout|fetch failed/i.test(msg);
 }
 
 function getCandidateModels(requestedModel = "") {
   const override = MODEL_NAME_RE.test(requestedModel) ? requestedModel : "";
   return [override, currentModelName, ...DEFAULT_FALLBACK_MODELS]
     .filter((name, index, arr) => name && arr.indexOf(name) === index);
-}
-
-function buildModelRequest(baseRequest, modelName, includeThinking = true) {
-  if (!includeThinking || typeof baseRequest === "string" || !baseRequest?.generationConfig) return baseRequest;
-  let thinkingConfig = null;
-  if (/^gemini-2\.5-/i.test(modelName)) {
-    thinkingConfig = { thinkingBudget: 512 };
-  } else if (/^gemini-3/i.test(modelName)) {
-    thinkingConfig = { thinkingLevel: "low" };
-  }
-  if (!thinkingConfig) return baseRequest;
-  return {
-    ...baseRequest,
-    generationConfig: {
-      ...baseRequest.generationConfig,
-      thinkingConfig
-    }
-  };
 }
 
 function maskApiKey(key) {
@@ -129,14 +108,7 @@ async function generateWithFallback(baseRequest, requestedModel = "") {
   for (const candidate of modelsToTry) {
     try {
       const candidateModel = genAI.getGenerativeModel({ model: candidate });
-      try {
-        return await candidateModel.generateContent(buildModelRequest(baseRequest, candidate, true), { timeout: MODEL_TIMEOUT_MS });
-      } catch (error) {
-        if (isThinkingConfigError(error)) {
-          return await candidateModel.generateContent(buildModelRequest(baseRequest, candidate, false), { timeout: MODEL_TIMEOUT_MS });
-        }
-        throw error;
-      }
+      return await candidateModel.generateContent(baseRequest, { timeout: MODEL_TIMEOUT_MS });
     } catch (error) {
       lastError = error;
       console.warn(`Model ${candidate} failed (${String(error?.message || "").split("\n")[0]})`);
@@ -411,7 +383,8 @@ app.post("/api/autoscan", async (req, res) => {
     if (/timeout|timed out|abort/i.test(message)) return res.status(504).json({ error: "Gemini took too long to respond. Press Retry in a moment." });
     if (/quota|resource exhausted|429/i.test(message)) return res.status(429).json({ error: "Gemini quota is exhausted or rate-limited. Wait a little, check your Gemini usage, and retry." });
     if (/api key|unauthenticated|permission denied|401|403/i.test(message)) return res.status(502).json({ error: "Gemini rejected the API key. Check GEMINI_API_KEY in server/.env and restart the server." });
-    return res.status(500).json({ error: "AutoScan failed. Check the local server terminal, internet connection, model configuration, and Gemini quota." });
+    const shortDetail = message.split("\n")[0].replace(/\[GoogleGenerativeAI Error\]:\s*/i, "").slice(0, 180);
+    return res.status(500).json({ error: shortDetail ? `AutoScan failed (${shortDetail})` : "AutoScan failed. Check the local server terminal, internet connection, model configuration, and Gemini quota." });
   }
 });
 
