@@ -2,12 +2,13 @@ import express from "express";
 import cors from "cors";
 import { GoogleGenerativeAI } from "@google/generative-ai";
 
-const DEFAULT_MODEL = "gemini-2.5-flash";
+const DEFAULT_MODEL = "gemini-3.8-flash";
 const DEFAULT_FALLBACK_MODELS = [
-  "gemini-2.5-flash",
+  "gemini-3.8-flash",
   "gemini-flash-latest",
-  "gemini-3-flash-preview",
-  "gemini-2.5-flash-lite"
+  "gemini-3.5-flash-lite",
+  "gemini-flash-lite-latest",
+  "gemini-3-flash-preview"
 ];
 const MODEL_TIMEOUT_MS = 12000;
 const UNAVAILABLE_MODEL_TTL_MS = 15 * 60 * 1000;
@@ -52,32 +53,10 @@ function isModelUnavailableError(error) {
   return /404|not found|no longer available/i.test(String(error?.message || ""));
 }
 
-function isThinkingConfigError(error) {
-  const msg = String(error?.message || "");
-  return /400|invalid.?argument/i.test(msg) && /thinking/i.test(msg);
-}
-
 function isRetryableModelError(error) {
   const msg = String(error?.message || "");
-  return /503|service unavailable|high demand|404|not found|no longer available|429|quota|resource exhausted|rate.?limit|timeout|timed out|abort|econnreset|etimedout|fetch failed/i.test(msg);
-}
-
-function buildModelRequest(baseRequest, modelName, includeThinking = true) {
-  if (!includeThinking || !baseRequest?.generationConfig) return baseRequest;
-  let thinkingConfig = null;
-  if (/^gemini-2\.5-/i.test(modelName)) {
-    thinkingConfig = { thinkingBudget: 512 };
-  } else if (/^gemini-3/i.test(modelName)) {
-    thinkingConfig = { thinkingLevel: "low" };
-  }
-  if (!thinkingConfig) return baseRequest;
-  return {
-    ...baseRequest,
-    generationConfig: {
-      ...baseRequest.generationConfig,
-      thinkingConfig
-    }
-  };
+  if (/api key|unauthenticated|permission denied|401|403/i.test(msg)) return false;
+  return /503|service unavailable|high demand|404|not found|no longer available|429|quota|resource exhausted|rate.?limit|400|invalid.?argument|not supported|timeout|timed out|abort|econnreset|etimedout|fetch failed/i.test(msg);
 }
 
 /**
@@ -108,14 +87,7 @@ async function generateWithFallback(baseRequest, requestedModel = "") {
   for (const candidate of modelsToTry) {
     try {
       const candidateModel = client.getGenerativeModel({ model: candidate });
-      try {
-        return await candidateModel.generateContent(buildModelRequest(baseRequest, candidate, true), { timeout: MODEL_TIMEOUT_MS });
-      } catch (error) {
-        if (isThinkingConfigError(error)) {
-          return await candidateModel.generateContent(buildModelRequest(baseRequest, candidate, false), { timeout: MODEL_TIMEOUT_MS });
-        }
-        throw error;
-      }
+      return await candidateModel.generateContent(baseRequest, { timeout: MODEL_TIMEOUT_MS });
     } catch (error) {
       lastError = error;
       console.warn(`Model ${candidate} failed (${String(error?.message || "").split("\n")[0]})`);
@@ -198,7 +170,8 @@ function mapGeminiError(error, defaultMessage) {
   if (/api key|unauthenticated|permission denied|401|403/i.test(message)) {
     return { status: 502, message: "Gemini rejected the API key. Check GEMINI_API_KEY in Vercel Environment Variables." };
   }
-  return { status: 500, message: defaultMessage };
+  const shortDetail = message.split("\n")[0].replace(/\[GoogleGenerativeAI Error\]:\s*/i, "").slice(0, 180);
+  return { status: 500, message: shortDetail ? `${defaultMessage} (${shortDetail})` : defaultMessage };
 }
 
 const app = express();
