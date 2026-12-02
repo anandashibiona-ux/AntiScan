@@ -10,7 +10,7 @@ const DEFAULT_FALLBACK_MODELS = [
   "gemini-flash-lite-latest",
   "gemini-3-flash-preview"
 ];
-const MODEL_TIMEOUT_MS = 12000;
+const MODEL_TIMEOUT_MS = 9000;
 const UNAVAILABLE_MODEL_TTL_MS = 15 * 60 * 1000;
 const MODEL_NAME_RE = /^[a-zA-Z0-9._-]{2,80}$/;
 const IMAGE_DATA_URL_RE = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/;
