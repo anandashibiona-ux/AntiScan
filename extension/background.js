@@ -1,5 +1,6 @@
 const DEFAULT_SERVER = "https://anti-scan-omega.vercel.app";
 const RETIRED_SERVERS = new Set(["https://scan-lime.vercel.app"]);
+const RETIRED_MODELS = new Set(["gemini-2.5-flash"]);
 const activeScans = new Map();
 const lastTriggerAt = { scan: 0, toggle: 0 };
 let scanCounter = 0;
@@ -31,7 +32,11 @@ async function getStoredConfig() {
   try {
     const stored = await chrome.storage.local.get(["serverUrl", "selectedModel"]);
     const raw = typeof stored?.serverUrl === "string" ? stored.serverUrl.trim().replace(/\/+$/, "") : "";
-    const selectedModel = typeof stored?.selectedModel === "string" ? stored.selectedModel.trim() : "";
+    let selectedModel = typeof stored?.selectedModel === "string" ? stored.selectedModel.trim() : "";
+    if (RETIRED_MODELS.has(selectedModel)) {
+      selectedModel = "";
+      await chrome.storage.local.set({ selectedModel: "" }).catch(() => {});
+    }
     if (!raw || RETIRED_SERVERS.has(raw)) {
       await chrome.storage.local.set({ serverUrl: DEFAULT_SERVER }).catch(() => {});
       return { serverUrl: DEFAULT_SERVER, selectedModel };
@@ -202,7 +207,7 @@ async function startScan(targetTab, autoRetried = false) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload)
-      }, 45000, controller.signal);
+      }, 55000, controller.signal);
 
       if (activeScans.get(tab.id)?.scanId !== scanId || controller.signal.aborted) return;
       await chrome.tabs.sendMessage(tab.id, {
