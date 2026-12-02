@@ -1,11 +1,13 @@
 const DEFAULT_SERVER = "https://anti-scan-omega.vercel.app";
 const RETIRED_SERVERS = new Set(["https://scan-lime.vercel.app"]);
-const runningTabs = new Set();
+const activeScans = new Map();
 const lastTriggerAt = { scan: 0, toggle: 0 };
+let scanCounter = 0;
 
 function shouldRunTrigger(kind) {
   const now = Date.now();
-  if (now - lastTriggerAt[kind] < 500) return false;
+  const minGap = kind === "scan" ? 250 : 400;
+  if (now - lastTriggerAt[kind] < minGap) return false;
   lastTriggerAt[kind] = now;
   return true;
 }
@@ -25,6 +27,55 @@ function normalizeServerUrl(raw) {
   throw new Error("Remote servers must use https:// (or use http://127.0.0.1:3037 locally).");
 }
 
+async function getStoredConfig() {
+  try {
+    const stored = await chrome.storage.local.get(["serverUrl", "selectedModel"]);
+    const raw = typeof stored?.serverUrl === "string" ? stored.serverUrl.trim().replace(/\/+$/, "") : "";
+    const selectedModel = typeof stored?.selectedModel === "string" ? stored.selectedModel.trim() : "";
+    if (!raw || RETIRED_SERVERS.has(raw)) {
+      await chrome.storage.local.set({ serverUrl: DEFAULT_SERVER }).catch(() => {});
+      return { serverUrl: DEFAULT_SERVER, selectedModel };
+    }
+    return { serverUrl: normalizeServerUrl(raw), selectedModel };
+  } catch {
+    return { serverUrl: DEFAULT_SERVER, selectedModel: "" };
+  }
+}
+
+async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 8000, externalSignal = null) {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  try {
+    const response = await fetch(url, { ...options, signal: controller.signal });
+    const data = await response.json().catch(() => ({ error: "Backend returned an unreadable response." }));
+    if (!response.ok) {
+      const err = new Error(data.error || `Backend request failed (${response.status}).`);
+      err.status = response.status;
+      throw err;
+    }
+    return data;
+  } catch (error) {
+    if (timedOut) {
+      const timeoutErr = new Error("Request timed out. Check the backend server and retry.");
+      timeoutErr.name = "TimeoutError";
+      throw timeoutErr;
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
+  }
+}
+
 async function fetchServerStatus(serverUrl) {
   const health = await fetchJsonWithTimeout(`${serverUrl}/health`, {}, 5000);
   if (health.supportsSettingsApi === false) {
@@ -38,25 +89,46 @@ async function fetchServerStatus(serverUrl) {
   }
 }
 
-async function getServerUrl() {
+async function optimizeScreenshot(dataUrl) {
   try {
-    const stored = await chrome.storage.local.get(["serverUrl"]);
-    const raw = typeof stored?.serverUrl === "string" ? stored.serverUrl.trim().replace(/\/+$/, "") : "";
-    if (!raw || RETIRED_SERVERS.has(raw)) {
-      await chrome.storage.local.set({ serverUrl: DEFAULT_SERVER }).catch(() => {});
-      return DEFAULT_SERVER;
+    const res = await fetch(dataUrl);
+    const blob = await res.blob();
+    const bitmap = await createImageBitmap(blob);
+    try {
+      const maxWidth = 1440;
+      if (bitmap.width <= maxWidth) return dataUrl;
+      const scale = maxWidth / bitmap.width;
+      const canvas = new OffscreenCanvas(maxWidth, Math.round(bitmap.height * scale));
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      const outBlob = await canvas.convertToBlob({ type: "image/jpeg", quality: 0.72 });
+      const buf = await outBlob.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      let binary = "";
+      for (let i = 0; i < bytes.length; i += 8192) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+      }
+      return `data:image/jpeg;base64,${btoa(binary)}`;
+    } finally {
+      bitmap.close();
     }
-    return normalizeServerUrl(raw);
   } catch {
-    return DEFAULT_SERVER;
+    return dataUrl;
   }
 }
 
-async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 8000) {
-  const response = await fetch(url, { ...options, signal: AbortSignal.timeout(timeoutMs) });
-  const data = await response.json().catch(() => ({ error: "Backend returned an unreadable response." }));
-  if (!response.ok) throw new Error(data.error || `Backend request failed (${response.status}).`);
-  return data;
+async function ensureContentScript(tabId) {
+  try {
+    await chrome.tabs.sendMessage(tabId, { type: "AUTOSCAN_PING" });
+    return true;
+  } catch {
+    try {
+      await chrome.scripting.executeScript({ target: { tabId }, files: ["content.js"] });
+      return true;
+    } catch {
+      return false;
+    }
+  }
 }
 
 async function toggleAutoScanPanel(targetTab) {
@@ -64,7 +136,7 @@ async function toggleAutoScanPanel(targetTab) {
   try {
     if (!tab?.id) [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
     if (!tab?.id) throw new Error("No active webpage was found.");
-    await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content.js"] });
+    await ensureContentScript(tab.id);
     await chrome.tabs.sendMessage(tab.id, { type: "AUTOSCAN_TOGGLE_VISIBILITY" });
   } catch (error) {
     if (tab?.id) {
@@ -76,41 +148,99 @@ async function toggleAutoScanPanel(targetTab) {
   }
 }
 
-async function startScan(targetTab) {
+async function startScan(targetTab, autoRetried = false) {
   let tab = targetTab;
+  let scanId = 0;
+  let controller = null;
   try {
     if (!tab?.id || !tab.windowId) {
       const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
       tab = active;
     }
     if (!tab?.id || !tab.windowId) throw new Error("No active webpage was found.");
-    if (runningTabs.has(tab.id)) return;
-    runningTabs.add(tab.id);
 
-    // Pre-resolve server URL & warm connection while hiding any existing panel before capture.
-    const [serverUrl, hasContentScript] = await Promise.all([
-      getServerUrl(),
-      chrome.tabs.sendMessage(tab.id, { type: "AUTOSCAN_HIDE_FOR_CAPTURE" }).then(() => true, () => false)
-    ]);
+    const prev = activeScans.get(tab.id);
+    if (prev) prev.controller.abort();
+
+    scanId = ++scanCounter;
+    controller = new AbortController();
+    activeScans.set(tab.id, { scanId, controller });
+
+    const { serverUrl, selectedModel } = await getStoredConfig();
     fetch(`${serverUrl}/health`).catch(() => {});
-    const screenshot = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "jpeg", quality: 60 });
-    if (!hasContentScript) {
-      try {
-        await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content.js"] });
-      } catch (e) {
-        throw new Error("Chrome cannot inject AutoScan on this page. Try a normal website; Chrome internal pages and protected pages are blocked.");
-      }
+
+    const ready = await ensureContentScript(tab.id);
+    if (!ready) {
+      throw new Error("Chrome cannot inject AutoScan on this page. Try a normal website; Chrome internal pages and protected pages are blocked.");
     }
-    await chrome.tabs.sendMessage(tab.id, { type: "AUTOSCAN_START", screenshot, server: serverUrl });
+
+    const prep = await chrome.tabs.sendMessage(tab.id, {
+      type: "AUTOSCAN_PREPARE",
+      scanId,
+      server: serverUrl
+    });
+
+    if (activeScans.get(tab.id)?.scanId !== scanId || controller.signal.aborted) return;
+
+    const rawScreenshot = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "jpeg", quality: 72 });
+    if (activeScans.get(tab.id)?.scanId !== scanId || controller.signal.aborted) return;
+
+    chrome.tabs.sendMessage(tab.id, { type: "AUTOSCAN_SCANNING", scanId, server: serverUrl }).catch(() => {});
+
+    const image = await optimizeScreenshot(rawScreenshot);
+    if (activeScans.get(tab.id)?.scanId !== scanId || controller.signal.aborted) return;
+
+    const payload = {
+      image,
+      domText: prep?.domText || "",
+      firstOnly: Boolean(prep?.firstOnly)
+    };
+    if (selectedModel) payload.model = selectedModel;
+
+    try {
+      const result = await fetchJsonWithTimeout(`${serverUrl}/api/autoscan`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      }, 45000, controller.signal);
+
+      if (activeScans.get(tab.id)?.scanId !== scanId || controller.signal.aborted) return;
+      await chrome.tabs.sendMessage(tab.id, {
+        type: "AUTOSCAN_RESULT",
+        scanId,
+        result,
+        capturedFingerprint: prep?.domFingerprint || ""
+      });
+    } catch (err) {
+      if (controller.signal.aborted || activeScans.get(tab.id)?.scanId !== scanId) return;
+      if (err?.status === 422 && !autoRetried) {
+        const check = await chrome.tabs.sendMessage(tab.id, {
+          type: "AUTOSCAN_CHECK_CHANGED",
+          previousFingerprint: prep?.domFingerprint || ""
+        }).catch(() => ({ changed: false }));
+        if (check?.changed && activeScans.get(tab.id)?.scanId === scanId) {
+          return await startScan(tab, true);
+        }
+      }
+      throw err;
+    }
   } catch (error) {
-    if (tab?.id) {
+    if (controller?.signal?.aborted) return;
+    if (tab?.id && (!scanId || activeScans.get(tab.id)?.scanId === scanId)) {
+      const msg = error?.name === "TimeoutError"
+        ? "Request timed out. Check the backend server and retry."
+        : (error?.message?.includes("fetch")
+          ? "Cannot reach the backend server. Check Server Settings or your internet connection."
+          : (error?.message || "Could not complete scan."));
       try {
-        await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content.js"] });
-        await chrome.tabs.sendMessage(tab.id, { type: "AUTOSCAN_ERROR", error: error?.message || "Could not capture this tab." });
+        await ensureContentScript(tab.id);
+        await chrome.tabs.sendMessage(tab.id, { type: "AUTOSCAN_ERROR", scanId, error: msg });
       } catch (_) { console.warn("AutoScan unavailable on this tab:", error); }
     }
   } finally {
-    if (tab?.id) runningTabs.delete(tab.id);
+    if (tab?.id && activeScans.get(tab.id)?.scanId === scanId) {
+      activeScans.delete(tab.id);
+    }
   }
 }
 
@@ -124,7 +254,7 @@ chrome.action.onClicked.addListener(() => {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === "AUTOSCAN_KEY_SCAN") {
-    if (shouldRunTrigger("scan")) void startScan(sender?.tab);
+    if (message.force || shouldRunTrigger("scan")) void startScan(sender?.tab);
     sendResponse({ ok: true });
     return false;
   }
@@ -133,47 +263,27 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     sendResponse({ ok: true });
     return false;
   }
-  if (message?.type === "AUTOSCAN_RECAPTURE") {
-    (async () => {
-      try {
-        const tab = sender.tab;
-        if (!tab?.id || !tab.windowId) throw new Error("The active tab is unavailable. Press Alt+X again.");
-        const screenshot = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "jpeg", quality: 60 });
-        sendResponse({ screenshot });
-      } catch (e) { sendResponse({ error: e?.message || "Screenshot capture failed." }); }
-    })();
-    return true;
-  }
-  if (message?.type === "AUTOSCAN_PROCESS") {
-    (async () => {
-      const serverUrl = await getServerUrl();
-      try {
-        const result = await fetchJsonWithTimeout(`${serverUrl}/api/autoscan`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ image: message.image, domText: message.domText || "", firstOnly: Boolean(message.firstOnly) })
-        }, 90000);
-        sendResponse({ ok: true, result });
-      } catch (e) {
-        const msg = e?.name === "TimeoutError" || e?.name === "AbortError"
-          ? "Request timed out. Check the backend server and retry."
-          : (e?.message || `Cannot reach backend at ${serverUrl}. Check Server Settings.`);
-        sendResponse({ ok: false, error: msg.includes("fetch") ? `Cannot reach the backend at ${serverUrl}. Check Server Settings or your internet connection.` : msg });
-      }
-    })();
-    return true;
-  }
   if (message?.type === "AUTOSCAN_GET_SETTINGS") {
     (async () => {
-      const serverUrl = await getServerUrl();
+      const { serverUrl, selectedModel } = await getStoredConfig();
       try {
         const status = await fetchServerStatus(serverUrl);
-        sendResponse({ ok: true, serverUrl, connected: true, ...status });
+        sendResponse({
+          ok: true,
+          serverUrl,
+          connected: true,
+          selectedModel,
+          serverModel: status.model || "",
+          ...status,
+          model: selectedModel || status.model || ""
+        });
       } catch (e) {
         sendResponse({
           ok: true,
           serverUrl,
           connected: false,
+          selectedModel,
+          model: selectedModel,
           error: e?.message || `Cannot reach ${serverUrl}`
         });
       }
@@ -184,8 +294,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     (async () => {
       try {
         const targetUrl = normalizeServerUrl(message.serverUrl);
+        const { selectedModel } = await getStoredConfig();
         const status = await fetchServerStatus(targetUrl);
-        sendResponse({ ok: true, serverUrl: targetUrl, ...status });
+        sendResponse({
+          ok: true,
+          serverUrl: targetUrl,
+          selectedModel,
+          serverModel: status.model || "",
+          ...status,
+          model: selectedModel || status.model || ""
+        });
       } catch (e) {
         sendResponse({ ok: false, error: e?.message?.includes("fetch") ? "Server is unreachable. Check the URL or verify the server is running." : (e?.message || "Connection check failed.") });
       }
@@ -196,32 +314,36 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     (async () => {
       try {
         const targetUrl = normalizeServerUrl(message.serverUrl);
-        await chrome.storage.local.set({ serverUrl: targetUrl });
+        const nextModel = typeof message.model === "string" ? message.model.trim() : "";
+        const nextKey = typeof message.apiKey === "string" ? message.apiKey.trim() : "";
 
-        const payload = {};
-        if (typeof message.model === "string" && message.model.trim()) payload.model = message.model.trim();
-        if (typeof message.apiKey === "string" && message.apiKey.trim()) payload.apiKey = message.apiKey.trim();
+        await chrome.storage.local.set({ serverUrl: targetUrl, selectedModel: nextModel });
 
-        let serverResponse = null;
-        if (Object.keys(payload).length > 0) {
-          serverResponse = await fetchJsonWithTimeout(`${targetUrl}/api/settings`, {
+        let status = await fetchServerStatus(targetUrl).catch(() => null);
+        if (status?.supportsSettingsApi && (nextModel || nextKey)) {
+          const payload = {};
+          if (nextModel) payload.model = nextModel;
+          if (nextKey) payload.apiKey = nextKey;
+          status = await fetchJsonWithTimeout(`${targetUrl}/api/settings`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload)
           }, 6000);
-        } else {
-          serverResponse = await fetchServerStatus(targetUrl).catch(() => null);
         }
+
         sendResponse({
           ok: true,
           serverUrl: targetUrl,
-          connected: Boolean(serverResponse),
-          ...(serverResponse || {})
+          connected: Boolean(status),
+          selectedModel: nextModel,
+          serverModel: status?.model || "",
+          ...(status || {}),
+          model: nextModel || status?.model || ""
         });
       } catch (e) {
         sendResponse({
           ok: false,
-          error: e?.message?.includes("fetch") ? "Saved URL locally, but could not reach the server to update model/API key." : (e?.message || "Failed to save settings.")
+          error: e?.message?.includes("fetch") ? "Saved URL locally, but could not reach the server." : (e?.message || "Failed to save settings.")
         });
       }
     })();

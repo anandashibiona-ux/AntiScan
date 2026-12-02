@@ -115,12 +115,14 @@ scanBtn.addEventListener("click", async () => {
       0, 0, crop.width, crop.height
     );
     const image = crop.toDataURL("image/png");
-    const stored = await chrome.storage.local.get(["serverUrl"]).catch(() => ({}));
+    const stored = await chrome.storage.local.get(["serverUrl", "selectedModel"]).catch(() => ({}));
     const serverUrl = (stored?.serverUrl || "https://anti-scan-omega.vercel.app").replace(/\/+$/, "");
+    const payloadBody = { image };
+    if (stored?.selectedModel) payloadBody.model = stored.selectedModel;
     const response = await fetch(`${serverUrl}/api/scan`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ image })
+      body: JSON.stringify(payloadBody)
     });
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(payload.error || `Server returned HTTP ${response.status}`);
