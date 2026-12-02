@@ -2,22 +2,23 @@ import express from "express";
 import cors from "cors";
 import { GoogleGenerativeAI } from "@google/generative-ai";
 
-const DEFAULT_MODEL = "gemini-flash-lite-latest";
+const DEFAULT_MODEL = "gemini-2.5-flash";
 const DEFAULT_FALLBACK_MODELS = [
-  "gemini-flash-lite-latest",
-  "gemini-3.5-flash-lite",
-  "gemini-3.1-flash-lite-preview",
-  "gemini-3-flash-preview"
+  "gemini-2.5-flash",
+  "gemini-flash-latest",
+  "gemini-3-flash-preview",
+  "gemini-2.5-flash-lite"
 ];
-const MODEL_TIMEOUT_MS = 7000;
+const MODEL_TIMEOUT_MS = 12000;
 const UNAVAILABLE_MODEL_TTL_MS = 15 * 60 * 1000;
+const MODEL_NAME_RE = /^[a-zA-Z0-9._-]{2,80}$/;
 const IMAGE_DATA_URL_RE = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/;
 
 let cachedKey = "";
 let cachedClient = null;
 const unavailableModels = new Map();
 
-function getRuntimeConfig() {
+function getRuntimeConfig(requestedModel = "") {
   const apiKey = (process.env.GEMINI_API_KEY || "").trim();
   const hasValidKey = Boolean(apiKey && !apiKey.includes("PASTE_YOUR"));
   const model = (process.env.GEMINI_MODEL || DEFAULT_MODEL).trim() || DEFAULT_MODEL;
@@ -26,7 +27,8 @@ function getRuntimeConfig() {
     .map(m => m.trim())
     .filter(Boolean);
   const fallbacks = customFallbacks.length ? customFallbacks : DEFAULT_FALLBACK_MODELS;
-  const candidateModels = [model, ...fallbacks]
+  const override = MODEL_NAME_RE.test(requestedModel) ? requestedModel : "";
+  const candidateModels = [override, model, ...fallbacks]
     .filter((name, index, arr) => name && arr.indexOf(name) === index);
 
   return { apiKey, hasValidKey, model, candidateModels };
@@ -50,17 +52,40 @@ function isModelUnavailableError(error) {
   return /404|not found|no longer available/i.test(String(error?.message || ""));
 }
 
+function isThinkingConfigError(error) {
+  const msg = String(error?.message || "");
+  return /400|invalid.?argument/i.test(msg) && /thinking/i.test(msg);
+}
+
 function isRetryableModelError(error) {
   const msg = String(error?.message || "");
   return /503|service unavailable|high demand|404|not found|no longer available|429|quota|resource exhausted|rate.?limit|timeout|timed out|abort|econnreset|etimedout|fetch failed/i.test(msg);
+}
+
+function buildModelRequest(baseRequest, modelName, includeThinking = true) {
+  if (!includeThinking || !baseRequest?.generationConfig) return baseRequest;
+  let thinkingConfig = null;
+  if (/^gemini-2\.5-/i.test(modelName)) {
+    thinkingConfig = { thinkingBudget: 512 };
+  } else if (/^gemini-3/i.test(modelName)) {
+    thinkingConfig = { thinkingLevel: "low" };
+  }
+  if (!thinkingConfig) return baseRequest;
+  return {
+    ...baseRequest,
+    generationConfig: {
+      ...baseRequest.generationConfig,
+      thinkingConfig
+    }
+  };
 }
 
 /**
  * Execute a Gemini generation request sequentially across candidate models so
  * results stay deterministic and each scan uses only one request on success.
  */
-async function generateWithFallback(request) {
-  const { apiKey, hasValidKey, candidateModels } = getRuntimeConfig();
+async function generateWithFallback(baseRequest, requestedModel = "") {
+  const { apiKey, hasValidKey, candidateModels } = getRuntimeConfig(requestedModel);
   if (!hasValidKey) {
     const err = new Error("Missing GEMINI_API_KEY in Vercel Environment Variables.");
     err.statusCode = 500;
@@ -83,7 +108,14 @@ async function generateWithFallback(request) {
   for (const candidate of modelsToTry) {
     try {
       const candidateModel = client.getGenerativeModel({ model: candidate });
-      return await candidateModel.generateContent(request, { timeout: MODEL_TIMEOUT_MS });
+      try {
+        return await candidateModel.generateContent(buildModelRequest(baseRequest, candidate, true), { timeout: MODEL_TIMEOUT_MS });
+      } catch (error) {
+        if (isThinkingConfigError(error)) {
+          return await candidateModel.generateContent(buildModelRequest(baseRequest, candidate, false), { timeout: MODEL_TIMEOUT_MS });
+        }
+        throw error;
+      }
     } catch (error) {
       lastError = error;
       console.warn(`Model ${candidate} failed (${String(error?.message || "").split("\n")[0]})`);
@@ -201,7 +233,8 @@ app.get("/health", (_req, res) => {
     ok: hasValidKey,
     model,
     hasApiKey: hasValidKey,
-    supportsSettingsApi: false
+    supportsSettingsApi: false,
+    supportsClientModel: true
   });
 });
 
@@ -213,7 +246,8 @@ app.get("/api/settings", (_req, res) => {
     hasApiKey: hasValidKey,
     apiKeyPreview: hasValidKey ? maskApiKey(apiKey) : "",
     availableModels: candidateModels,
-    supportsSettingsApi: false
+    supportsSettingsApi: false,
+    supportsClientModel: true
   });
 });
 
@@ -235,10 +269,11 @@ app.post("/api/scan", async (req, res) => {
       return res.status(parsedImage.errorStatus).json({ error: parsedImage.error });
     }
 
+    const requestedModel = typeof req.body?.model === "string" ? req.body.model.trim() : "";
     const cloudPrompt = [
       "You are Ask Gemini, a helpful study assistant.",
       "Read and answer the question shown in this screenshot.",
-      "If it is a multiple-choice question, identify the correct option and explain briefly.",
+      "If it is a multiple-choice question, verify every option step-by-step, identify the exact correct option, and explain briefly.",
       "If the question is incomplete or unreadable, say what is missing instead of inventing details.",
       "Give a clear, direct answer followed by a short explanation when useful."
     ].join("\n");
@@ -251,7 +286,7 @@ app.post("/api/scan", async (req, res) => {
           { inlineData: { mimeType: parsedImage.mimeType, data: parsedImage.base64Data } }
         ]
       }]
-    });
+    }, requestedModel);
 
     return res.json({ extractedText: "", answer: result.response.text() });
   } catch (error) {
@@ -278,19 +313,20 @@ app.post("/api/autoscan", async (req, res) => {
 
     const domText = typeof req.body?.domText === "string" ? req.body.domText.slice(0, 12000).trim() : "";
     const firstOnly = Boolean(req.body?.firstOnly);
+    const requestedModel = typeof req.body?.model === "string" ? req.body.model.trim() : "";
 
     const baseRules = [
-      "You are Ask Gemini AutoScan, a careful study assistant.",
+      "You are Ask Gemini AutoScan, an exact and careful study assistant.",
       "Use only visible questions, answer options, ordering steps, and any visible code editors or reference panes on screen (plus `VISIBLE_OR_DOM_CODE`, or `PREVIOUS_QUIZ_CODE` ONLY when a question asks about 'the provided implementation/code' and none is currently visible); ignore navigation, ads, unrelated paragraphs, browser UI, and page boilerplate.",
       "Preserve the original question order.",
       "Do not guess missing or unreadable text; say when something is unclear.",
-      "In `explanation`, trace any code line-by-line (checking every `if` condition and branch) or math step-by-step, then give a concise T/F verdict for each option BEFORE writing `answer`.",
+      "In `explanation`, verify EVERY step concisely BEFORE writing `answer`: (1) for letter/number/symbol ciphers or coded-language questions, write the exact 1-to-1 mapping or arithmetic shift for EVERY position 1..N, construct the encoded/decoded result character-by-character, and compare EVERY character left-to-right against every option (watch closely for swapped/transposed letters like GULNQ vs GULQN); (2) for code, trace line-by-line checking every branch and loop; (3) for math/logic, compute step-by-step; (4) give a concise T/F verdict for each option.",
       "Question-type formatting rules for `answer`:",
-      "- Single-choice MCQ (round radio buttons): give the correct option letter/number and its text.",
+      "- Single-choice MCQ (round radio buttons): give the exact option number/letter and exact option text (e.g. `2. GULQN`).",
       "- Multi-select ('Select all that apply' or square checkboxes, even if not explicitly stated, or when multiple options are valid): ignore any currently checked/selected box on screen and copy EVERY option marked T/True in `explanation` into `answer` (one per line).",
       "- Ordering / Arrange / Drag-and-Drop steps: return the COMPLETE ordered sequence from step 1 to the last step (numbered 1, 2, 3...) with the exact step text.",
       "- Short answer / fill-in-the-blank: give the exact concise answer.",
-      "For each question provide `question`, `options` (array of strings), `explanation` (concise verification), and `answer` (string).",
+      "For each question provide `question`, `options` (array of strings), `explanation` (concise step-by-step verification), and `answer` (string).",
       'Return compact single-line JSON only (no indentation or pretty-printing), matching this exact schema: {"questions":[{"question":"...","options":["..."],"explanation":"...","answer":"..."}]}. If no question is detected, return {"questions":[]}.'
     ].join(" ");
 
@@ -313,15 +349,15 @@ app.post("/api/autoscan", async (req, res) => {
           { inlineData: { mimeType: parsedImage.mimeType, data: parsedImage.base64Data } }
         ]
       }],
-      generationConfig: { responseMimeType: "application/json", temperature: 0, maxOutputTokens: 1024 }
+      generationConfig: { responseMimeType: "application/json", temperature: 0, maxOutputTokens: 2048 }
     };
 
     let questions;
     try {
-      questions = parseAutoScanQuestions(await generateWithFallback(request), firstOnly);
+      questions = parseAutoScanQuestions(await generateWithFallback(request, requestedModel), firstOnly);
     } catch (err) {
       if (err?.statusCode === 502) {
-        questions = parseAutoScanQuestions(await generateWithFallback(request), firstOnly);
+        questions = parseAutoScanQuestions(await generateWithFallback(request, requestedModel), firstOnly);
       } else {
         throw err;
       }
