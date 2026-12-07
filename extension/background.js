@@ -4,6 +4,7 @@ const RETIRED_MODELS = new Set(["gemini-2.5-flash"]);
 const activeScans = new Map();
 const lastTriggerAt = { scan: 0, toggle: 0 };
 let scanCounter = 0;
+let lastCaptureAt = 0;
 
 function shouldRunTrigger(kind) {
   const now = Date.now();
@@ -153,7 +154,28 @@ async function toggleAutoScanPanel(targetTab) {
   }
 }
 
-async function startScan(targetTab, autoRetried = false) {
+async function captureTabSafe(windowId, signal) {
+  const waitMs = Math.max(0, 700 - (Date.now() - lastCaptureAt));
+  if (waitMs > 0) {
+    await new Promise((r) => setTimeout(r, waitMs));
+    if (signal?.aborted) throw new Error("Scan cancelled.");
+  }
+  try {
+    lastCaptureAt = Date.now();
+    return await chrome.tabs.captureVisibleTab(windowId, { format: "jpeg", quality: 72 });
+  } catch (err) {
+    if (/MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND|quota/i.test(String(err?.message || ""))) {
+      await new Promise((r) => setTimeout(r, 850));
+      if (signal?.aborted) throw new Error("Scan cancelled.");
+      lastCaptureAt = Date.now();
+      return await chrome.tabs.captureVisibleTab(windowId, { format: "jpeg", quality: 72 });
+    }
+    throw err;
+  }
+}
+
+async function startScan(targetTab, options = {}) {
+  const { autoRetried = false, forceScreenshot = false } = typeof options === "boolean" ? { autoRetried: options } : options;
   let tab = targetTab;
   let scanId = 0;
   let controller = null;
@@ -182,24 +204,29 @@ async function startScan(targetTab, autoRetried = false) {
     const prep = await chrome.tabs.sendMessage(tab.id, {
       type: "AUTOSCAN_PREPARE",
       scanId,
-      server: serverUrl
+      server: serverUrl,
+      forceScreenshot
     });
 
     if (activeScans.get(tab.id)?.scanId !== scanId || controller.signal.aborted) return;
 
-    const rawScreenshot = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "jpeg", quality: 72 });
-    if (activeScans.get(tab.id)?.scanId !== scanId || controller.signal.aborted) return;
-
-    chrome.tabs.sendMessage(tab.id, { type: "AUTOSCAN_SCANNING", scanId, server: serverUrl }).catch(() => {});
-
-    const image = await optimizeScreenshot(rawScreenshot);
-    if (activeScans.get(tab.id)?.scanId !== scanId || controller.signal.aborted) return;
+    const useScreenshot = Boolean(forceScreenshot || prep?.needsScreenshot);
+    let image = "";
+    if (useScreenshot) {
+      const rawScreenshot = await captureTabSafe(tab.windowId, controller.signal);
+      if (activeScans.get(tab.id)?.scanId !== scanId || controller.signal.aborted) return;
+      chrome.tabs.sendMessage(tab.id, { type: "AUTOSCAN_SCANNING", scanId, server: serverUrl }).catch(() => {});
+      image = await optimizeScreenshot(rawScreenshot);
+      if (activeScans.get(tab.id)?.scanId !== scanId || controller.signal.aborted) return;
+    } else {
+      chrome.tabs.sendMessage(tab.id, { type: "AUTOSCAN_SCANNING", scanId, server: serverUrl }).catch(() => {});
+    }
 
     const payload = {
-      image,
       domText: prep?.domText || "",
       firstOnly: Boolean(prep?.firstOnly)
     };
+    if (image) payload.image = image;
     if (selectedModel) payload.model = selectedModel;
 
     try {
@@ -218,13 +245,16 @@ async function startScan(targetTab, autoRetried = false) {
       });
     } catch (err) {
       if (controller.signal.aborted || activeScans.get(tab.id)?.scanId !== scanId) return;
+      if (!useScreenshot && (err?.status === 400 || err?.status === 422) && !autoRetried) {
+        return await startScan(tab, { autoRetried: true, forceScreenshot: true });
+      }
       if (err?.status === 422 && !autoRetried) {
         const check = await chrome.tabs.sendMessage(tab.id, {
           type: "AUTOSCAN_CHECK_CHANGED",
           previousFingerprint: prep?.domFingerprint || ""
         }).catch(() => ({ changed: false }));
         if (check?.changed && activeScans.get(tab.id)?.scanId === scanId) {
-          return await startScan(tab, true);
+          return await startScan(tab, { autoRetried: true, forceScreenshot });
         }
       }
       throw err;

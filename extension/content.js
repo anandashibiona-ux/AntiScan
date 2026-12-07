@@ -10,11 +10,27 @@
     "gemini-3-flash-preview"
   ];
   let host, shadow, currentServer = DEFAULT_SERVER, loadedModel = "", supportsSettingsApi = true, supportsClientModel = true;
-  let currentScanId = 0, minimized = false, panelHidden = false, settingsOpen = false, firstOnlyPref = false;
+  let currentScanId = 0, minimized = false, panelHidden = false, settingsOpen = false, firstOnlyPref = false, scanWatchdogTimer = null;
   chrome.storage?.local?.get(["firstOnly"]).then((stored) => {
     if (typeof stored?.firstOnly === "boolean") firstOnlyPref = stored.firstOnly;
   }).catch(() => {});
   const $ = (s) => shadow.querySelector(s);
+
+  function clearWatchdog() {
+    if (scanWatchdogTimer) {
+      clearTimeout(scanWatchdogTimer);
+      scanWatchdogTimer = null;
+    }
+  }
+
+  function armWatchdog(scanId) {
+    clearWatchdog();
+    scanWatchdogTimer = setTimeout(() => {
+      if (scanId === currentScanId && host?.isConnected) {
+        showError("Scan timed out. Check your internet connection or click Retry.");
+      }
+    }, 58000);
+  }
 
   function ensurePanel() {
     if (host?.isConnected) return;
@@ -45,7 +61,7 @@
       firstOnlyPref = $("#firstOnly").checked;
       chrome.storage?.local?.set({ firstOnly: firstOnlyPref }).catch(() => {});
     });
-    $("#close").addEventListener("click", () => { host.remove(); host = null; settingsOpen = false; panelHidden = true; });
+    $("#close").addEventListener("click", () => { clearWatchdog(); host.remove(); host = null; settingsOpen = false; panelHidden = true; });
     $("#min").addEventListener("click", () => { minimized = !minimized; $(".panel").classList.toggle("collapsed", minimized); $("#min").textContent = minimized ? "□" : "−"; });
     $("#again").addEventListener("click", () => triggerScanFromUi());
     $("#retry").addEventListener("click", () => triggerScanFromUi());
@@ -275,10 +291,40 @@
   }
 
   function isElementVisible(node) {
-    if (!node || node.closest("#ask-gemini-autoscan-host, nav, header, footer, [role=navigation], [aria-hidden=true]")) return false;
+    if (!node || node.closest("#ask-gemini-autoscan-host, nav, header, footer, [role=navigation], [aria-hidden=true], [class*=palette i], [class*=watermark i]")) return false;
     if (!node.getClientRects().length) return false;
     const style = getComputedStyle(node);
     return style.display !== "none" && style.visibility !== "hidden" && style.opacity !== "0";
+  }
+
+  function hasVisualQuestionContent(domText) {
+    try {
+      if (!domText || domText.length < 40) return true;
+      if (/[\uE000-\uF8FF]/.test(domText)) return true;
+
+      const visibleInputs = [...document.querySelectorAll("input[type=radio], input[type=checkbox], [role=radio], [role=checkbox]")]
+        .filter((el) => isElementVisible(el));
+      const lines = domText.split("\n").map((l) => l.trim()).filter(Boolean);
+      if (visibleInputs.length < 2 && lines.length < 3) return true;
+
+      if (document.querySelector(".ace_editor, .cm-editor, .CodeMirror, .katex, .MathJax, pre, table, video, iframe")) {
+        const block = document.querySelector(".ace_editor, .cm-editor, .CodeMirror, .katex, .MathJax, pre, table, video, iframe");
+        if (block && isElementVisible(block)) return true;
+      }
+
+      const visuals = document.querySelectorAll("img, canvas, svg");
+      for (const v of visuals) {
+        if (!isElementVisible(v)) continue;
+        if (v.closest("button")) continue;
+        const r = v.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) continue;
+        const insideQuestion = Boolean(v.closest("label, [role=option], [role=radio], [role=checkbox], [class*=question i], [class*=option i], [class*=choice i], p"));
+        if (insideQuestion || (r.width > 36 && r.height > 36)) return true;
+      }
+      return false;
+    } catch {
+      return true;
+    }
   }
 
   function isPageLoading() {
@@ -411,13 +457,16 @@
       currentScanId = msg.scanId || currentScanId;
       currentServer = msg.server || currentServer;
       (async () => {
-        if (host?.isConnected) host.style.display = "none";
         await waitIfPageLoading();
-        await waitForPaint();
         const domText = extractRelevantDomText();
         const domFingerprint = getDomFingerprint(domText);
         const firstOnly = host?.isConnected ? Boolean($("#firstOnly")?.checked) : firstOnlyPref;
-        sendResponse({ domText, domFingerprint, firstOnly });
+        const needsScreenshot = Boolean(msg.forceScreenshot) || hasVisualQuestionContent(domText);
+        if (needsScreenshot && host?.isConnected) {
+          host.style.display = "none";
+          await waitForPaint();
+        }
+        sendResponse({ domText, domFingerprint, firstOnly, needsScreenshot });
       })();
       return true;
     }
@@ -433,6 +482,7 @@
       $("#staleWarn").classList.add("hidden");
       $("#results").replaceChildren();
       setStatus("Generating answer with Gemini…", true);
+      armWatchdog(currentScanId);
       return false;
     }
     if (msg?.type === "AUTOSCAN_CHECK_CHANGED") {
@@ -442,6 +492,7 @@
     }
     if (msg?.type === "AUTOSCAN_RESULT") {
       if (msg.scanId && msg.scanId !== currentScanId) return false;
+      clearWatchdog();
       const currentFp = getDomFingerprint(extractRelevantDomText());
       const changed = Boolean(msg.capturedFingerprint && currentFp && currentFp !== msg.capturedFingerprint);
       render(msg.result, changed);
@@ -453,6 +504,7 @@
     }
     if (msg?.type === "AUTOSCAN_ERROR") {
       if (msg.scanId && currentScanId && msg.scanId !== currentScanId) return false;
+      clearWatchdog();
       showError(msg.error || "Unable to start scan on this page.");
       return false;
     }
