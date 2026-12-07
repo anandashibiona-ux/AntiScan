@@ -10,7 +10,7 @@
     "gemini-3-flash-preview"
   ];
   let host, shadow, currentServer = DEFAULT_SERVER, loadedModel = "", supportsSettingsApi = true, supportsClientModel = true;
-  let currentScanId = 0, minimized = false, panelHidden = false, settingsOpen = false, firstOnlyPref = false, scanWatchdogTimer = null;
+  let currentScanId = 0, minimized = false, panelHidden = false, settingsOpen = false, firstOnlyPref = false, scanWatchdogTimer = null, lastCapturedFingerprint = "";
   chrome.storage?.local?.get(["firstOnly"]).then((stored) => {
     if (typeof stored?.firstOnly === "boolean") firstOnlyPref = stored.firstOnly;
   }).catch(() => {});
@@ -63,8 +63,12 @@
     });
     $("#close").addEventListener("click", () => { clearWatchdog(); host.remove(); host = null; settingsOpen = false; panelHidden = true; });
     $("#min").addEventListener("click", () => { minimized = !minimized; $(".panel").classList.toggle("collapsed", minimized); $("#min").textContent = minimized ? "□" : "−"; });
-    $("#again").addEventListener("click", () => triggerScanFromUi());
-    $("#retry").addEventListener("click", () => triggerScanFromUi());
+    $("#again").addEventListener("click", () => {
+      const currentFp = getDomFingerprint(extractRelevantDomText());
+      const sameQuestion = Boolean(lastCapturedFingerprint && currentFp === lastCapturedFingerprint);
+      triggerScanFromUi(sameQuestion);
+    });
+    $("#retry").addEventListener("click", () => triggerScanFromUi(true));
     $("#copy").addEventListener("click", async () => { const text = shadow.querySelector("#results").innerText; try { await navigator.clipboard.writeText(text || ""); $("#copy").textContent = "Copied!"; setTimeout(() => { if(host?.isConnected) $("#copy").textContent = "Copy Answer"; }, 1200); } catch { setStatus("Clipboard blocked. Select and copy the answer manually.", false); } });
     $("#settingsBtn").addEventListener("click", () => toggleSettings(!settingsOpen));
     $("#cfgBack").addEventListener("click", () => toggleSettings(false));
@@ -86,13 +90,13 @@
     head.addEventListener("pointerup", () => drag=null);
   }
 
-  function triggerScanFromUi() {
+  function triggerScanFromUi(forceScreenshot = false) {
     ensurePanel();
     if (settingsOpen) void toggleSettings(false);
     setStatus("Starting scan…", true);
     $("#results").replaceChildren();
     $("#staleWarn").classList.add("hidden");
-    chrome.runtime.sendMessage({ type: "AUTOSCAN_KEY_SCAN", force: true }).catch(() => {});
+    chrome.runtime.sendMessage({ type: "AUTOSCAN_KEY_SCAN", force: true, forceScreenshot }).catch(() => {});
   }
 
   function setCfgMessage(text, isError = false) {
@@ -291,21 +295,20 @@
   }
 
   function isElementVisible(node) {
-    if (!node || node.closest("#ask-gemini-autoscan-host, nav, header, footer, [role=navigation], [aria-hidden=true], [class*=palette i], [class*=watermark i]")) return false;
+    if (!node || node.closest("#ask-gemini-autoscan-host, nav, header, footer, aside, [role=navigation], [aria-hidden=true], [class*=palette i], [class*=watermark i]")) return false;
     if (!node.getClientRects().length) return false;
     const style = getComputedStyle(node);
-    return style.display !== "none" && style.visibility !== "hidden" && style.opacity !== "0";
+    if (style.display === "none" || style.visibility === "hidden") return false;
+    const opacity = parseFloat(style.opacity || "1");
+    if (opacity === 0 || (style.pointerEvents === "none" && opacity < 0.45)) return false;
+    return true;
   }
 
-  function hasVisualQuestionContent(domText) {
+  function hasVisualQuestionContent(domText, optionCount = 0) {
     try {
       if (!domText || domText.length < 40) return true;
+      if (optionCount < 2) return true;
       if (/[\uE000-\uF8FF]/.test(domText)) return true;
-
-      const visibleInputs = [...document.querySelectorAll("input[type=radio], input[type=checkbox], [role=radio], [role=checkbox]")]
-        .filter((el) => isElementVisible(el));
-      const lines = domText.split("\n").map((l) => l.trim()).filter(Boolean);
-      if (visibleInputs.length < 2 && lines.length < 3) return true;
 
       if (document.querySelector(".ace_editor, .cm-editor, .CodeMirror, .katex, .MathJax, pre, table, video, iframe")) {
         const block = document.querySelector(".ace_editor, .cm-editor, .CodeMirror, .katex, .MathJax, pre, table, video, iframe");
@@ -405,15 +408,105 @@
     } catch { return ""; }
   }
 
-  function extractRelevantDomText() {
+  const UI_CHROME_RE = /^(?:save\s*&\s*next|previous|next|skip|mark for review|clear response|submit quiz|end practice|show explanation|practice instructions|cancel|start|leave|continue here|saving\.{0,3}|saved)$/i;
+
+  function cleanOptionText(raw) {
+    return (raw || "")
+      .replace(/\s*\b(?:saving\.{0,3}|saved)\s*$/i, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function extractStructuredOptions() {
+    const options = [];
+    const seen = new Set();
+    const pushOption = (raw) => {
+      const cleaned = cleanOptionText(raw);
+      if (cleaned.length >= 1 && cleaned.length <= 500 && !UI_CHROME_RE.test(cleaned) && !seen.has(cleaned)) {
+        seen.add(cleaned);
+        options.push(cleaned);
+      }
+    };
+
+    const nativeControls = [...document.querySelectorAll("input[type=radio], input[type=checkbox], [role=radio], [role=checkbox], [role=option]")]
+      .filter((el) => isElementVisible(el));
+    for (const ctrl of nativeControls) {
+      const container = ctrl.closest("label, [role=radio], [role=checkbox], [role=option], li") || ctrl.parentElement;
+      const text = ctrl.matches("input")
+        ? (ctrl.labels?.[0]?.innerText || container?.innerText || ctrl.getAttribute("aria-label") || "")
+        : (ctrl.innerText || ctrl.textContent || "");
+      pushOption(text);
+    }
+
+    if (options.length < 2) {
+      const classOptions = [...document.querySelectorAll("[class*=option i], [class*=choice i]")]
+        .filter((el) => isElementVisible(el) && !el.querySelector("[class*=option i], [class*=choice i]"));
+      for (const el of classOptions) {
+        pushOption(el.innerText || el.textContent || "");
+      }
+    }
+
+    if (options.length < 2) {
+      const optionStartRe = /^[A-H](?:[.):]\s*|(?:\r?\n|\t|\s{2,})\s*)\S/;
+      const parseLetterCard = (el) => {
+        const text = (el.innerText || "").trim();
+        if (!text || text.length > 450) return null;
+        const innerLetterMatches = text.match(/(?:^|\n)[A-H](?:[.):]|\r?\n)/g);
+        if (innerLetterMatches && innerLetterMatches.length > 1) return null;
+
+        const firstChild = el.firstElementChild;
+        const badgeText = (firstChild?.innerText || "").trim();
+        if (/^[A-H]$/.test(badgeText) && text.length > badgeText.length + 1) {
+          const rest = cleanOptionText(text.slice(badgeText.length));
+          if (rest) return { letter: badgeText, body: rest };
+        }
+        if (optionStartRe.test(text)) {
+          const m = text.match(/^([A-H])(?:[.):]\s*|(?:\r?\n|\t|\s{2,})\s*)([\s\S]+)$/);
+          if (m) return { letter: m[1], body: cleanOptionText(m[2]) };
+        }
+        return null;
+      };
+
+      const cardCandidates = [...document.querySelectorAll("button, [role=button], [tabindex], div, label, li")]
+        .filter((el) => {
+          if (!isElementVisible(el)) return false;
+          const r = el.getBoundingClientRect();
+          if (r.width < 100 || r.height < 18 || r.height > 240) return false;
+          if (el.querySelector("button, [role=button]")) return false;
+          return Boolean(parseLetterCard(el));
+        });
+
+      const distinctLetters = new Set();
+      const lettered = [];
+      for (const el of cardCandidates) {
+        const parsed = parseLetterCard(el);
+        if (!parsed) continue;
+        if (!distinctLetters.has(parsed.letter)) {
+          distinctLetters.add(parsed.letter);
+          lettered.push(`${parsed.letter}. ${parsed.body}`);
+        }
+      }
+      if (distinctLetters.has("A") && distinctLetters.has("B")) {
+        for (const item of lettered) pushOption(item);
+      }
+    }
+
+    return options.slice(0, 12);
+  }
+
+  function extractDomSnapshot() {
     try {
-      const nodes = [...document.querySelectorAll("h1,h2,h3,p,label,li,[role=question],[role=option],[role=listitem],[role=checkbox],[role=radio],[draggable=true],[data-rbd-draggable-id],.question,[class*=question i],[class*=option i],[class*=choice i],[class*=step i],[class*=prompt i],[class*=statement i],input[type=radio],input[type=checkbox]")];
+      const options = extractStructuredOptions();
+      const nodes = [...document.querySelectorAll("h1,h2,h3,h4,p,label,li,button,[role=question],[role=option],[role=listitem],[role=checkbox],[role=radio],[draggable=true],[data-rbd-draggable-id],.question,[class*=question i],[class*=option i],[class*=choice i],[class*=step i],[class*=prompt i],[class*=statement i],input[type=radio],input[type=checkbox]")];
       const seen = new Set();
       const lines = [];
       for (const n of nodes) {
         if (!isElementVisible(n)) continue;
-        const text = (n.matches("input") ? (n.labels?.[0]?.innerText || n.getAttribute("aria-label") || "") : (n.innerText || n.textContent || "")).trim();
-        if (text.length > 1 && text.length < 1200 && !seen.has(text)) {
+        const raw = n.matches("input")
+          ? (n.labels?.[0]?.innerText || n.getAttribute("aria-label") || "")
+          : (n.innerText || n.textContent || "");
+        const text = raw.replace(/\s+/g, " ").trim();
+        if (text.length > 1 && text.length < 1200 && !UI_CHROME_RE.test(text) && !seen.has(text)) {
           seen.add(text);
           lines.push(text);
           if (lines.length >= 120) break;
@@ -428,10 +521,22 @@
       if (checkboxes.length >= 2) {
         lines.unshift("QUESTION_UI_HINT: Multi-select checkboxes detected (Select all that apply — evaluate EVERY option independently and list ALL correct options).");
       }
+      if (options.length >= 2) {
+        lines.push(`DETECTED_OPTIONS (use ONLY these exact options):\n${options.map((o, i) => `${i + 1}. ${o}`).join("\n")}`);
+      }
       const codeSection = extractCodeContext();
       if (codeSection) lines.push(codeSection);
-      return lines.join("\n").slice(0, 12000);
-    } catch { return ""; }
+      return {
+        domText: lines.join("\n").slice(0, 12000),
+        optionCount: options.length
+      };
+    } catch {
+      return { domText: "", optionCount: 0 };
+    }
+  }
+
+  function extractRelevantDomText() {
+    return extractDomSnapshot().domText;
   }
 
   window.addEventListener("keydown", (event) => {
@@ -458,10 +563,10 @@
       currentServer = msg.server || currentServer;
       (async () => {
         await waitIfPageLoading();
-        const domText = extractRelevantDomText();
+        const { domText, optionCount } = extractDomSnapshot();
         const domFingerprint = getDomFingerprint(domText);
         const firstOnly = host?.isConnected ? Boolean($("#firstOnly")?.checked) : firstOnlyPref;
-        const needsScreenshot = Boolean(msg.forceScreenshot) || hasVisualQuestionContent(domText);
+        const needsScreenshot = Boolean(msg.forceScreenshot) || hasVisualQuestionContent(domText, optionCount);
         if (needsScreenshot && host?.isConnected) {
           host.style.display = "none";
           await waitForPaint();
@@ -493,6 +598,7 @@
     if (msg?.type === "AUTOSCAN_RESULT") {
       if (msg.scanId && msg.scanId !== currentScanId) return false;
       clearWatchdog();
+      lastCapturedFingerprint = msg.capturedFingerprint || "";
       const currentFp = getDomFingerprint(extractRelevantDomText());
       const changed = Boolean(msg.capturedFingerprint && currentFp && currentFp !== msg.capturedFingerprint);
       render(msg.result, changed);

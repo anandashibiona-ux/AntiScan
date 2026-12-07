@@ -289,7 +289,9 @@ chrome.action.onClicked.addListener(() => {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === "AUTOSCAN_KEY_SCAN") {
-    if (message.force || shouldRunTrigger("scan")) void startScan(sender?.tab);
+    if (message.force || shouldRunTrigger("scan")) {
+      void startScan(sender?.tab, { forceScreenshot: Boolean(message.forceScreenshot) });
+    }
     sendResponse({ ok: true });
     return false;
   }
