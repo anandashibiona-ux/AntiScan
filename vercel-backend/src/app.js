@@ -374,9 +374,9 @@ app.post("/api/autoscan", async (req, res) => {
       "Use only visible questions, answer options, ordering steps, and any visible code editors or reference panes on screen (plus `VISIBLE_OR_DOM_CODE`, or `PREVIOUS_QUIZ_CODE` ONLY when a question asks about 'the provided implementation/code' and none is currently visible); ignore navigation, ads, unrelated paragraphs, browser UI, and page boilerplate.",
       "Preserve the original question order.",
       "Do not guess missing or unreadable text; say when something is unclear.",
-      "In `explanation`, verify EVERY step concisely BEFORE writing `answer`: (1) for letter/number/symbol ciphers or coded-language questions, write the exact 1-to-1 mapping or arithmetic shift for EVERY position 1..N, construct the encoded/decoded result character-by-character, and compare EVERY character left-to-right against every option (watch closely for swapped/transposed letters like GULNQ vs GULQN); (2) for code, trace line-by-line checking every branch and loop; (3) for math/logic, compute step-by-step; (4) give a concise T/F verdict for each option.",
+      "In `explanation`, verify EVERY step concisely BEFORE writing `answer`: (1) for letter/number/symbol ciphers or coded-language questions, write the exact 1-to-1 mapping or arithmetic shift for EVERY position 1..N, construct the encoded/decoded result character-by-character, and compare EVERY character left-to-right against every option (watch closely for swapped/transposed letters like GULNQ vs GULQN); (2) for code, trace line-by-line checking every branch and loop; (3) for math/logic, compute step-by-step; (4) watch for negative wording (NOT / EXCEPT / FALSE / INCORRECT / LEAST); (5) give a concise T/F verdict for each option.",
       "Question-type formatting rules for `answer`:",
-      "- Single-choice MCQ (round radio buttons): give the exact option number/letter and exact option text (e.g. `2. GULQN`).",
+      "- Single-choice MCQ (round radio buttons or A/B/C/D cards): give the exact option label (e.g. A/B/C/D or 1/2/3/4) and exact option text as shown (never reword or invent options).",
       "- Multi-select ('Select all that apply' or square checkboxes, even if not explicitly stated, or when multiple options are valid): ignore any currently checked/selected box on screen and copy EVERY option marked T/True in `explanation` into `answer` (one per line).",
       "- Ordering / Arrange / Drag-and-Drop steps: return the COMPLETE ordered sequence from step 1 to the last step (numbered 1, 2, 3...) with the exact step text.",
       "- Short answer / fill-in-the-blank: give the exact concise answer.",
@@ -404,7 +404,7 @@ app.post("/api/autoscan", async (req, res) => {
           {
             text: [
               baseRules,
-              "Read the question and options directly from the extracted webpage text below.",
+              "Read the question and options directly from the extracted webpage text below (especially DETECTED_OPTIONS). NEVER invent or guess missing/placeholder options; if options are missing for a multiple-choice question, return {\"questions\":[]}.",
               firstOnlyInstruction,
               `ACCESSIBLE_DOM_TEXT:\n${domText}`
             ].filter(Boolean).join("\n")
@@ -425,6 +425,10 @@ app.post("/api/autoscan", async (req, res) => {
       } else {
         throw err;
       }
+    }
+
+    if (!parsedImage && questions.some((q) => /^(?:unclear|unknown|n\/a)\b|missing\s+options|options?\s+(?:are\s+)?(?:not\s+visible|missing|not\s+provided)|placeholder/i.test(`${q.answer} ${q.options.join(" ")}`))) {
+      questions = [];
     }
 
     if (!questions.length) {
