@@ -191,6 +191,14 @@ async function generateWithFallback(baseRequest, requestedModel = "") {
       if (!isRetryableModelError(error)) throw error;
     }
   }
+  if (isSlowOrBusyError(lastError) && modelsToTry.length > 0) {
+    await new Promise((r) => setTimeout(r, 350));
+    try {
+      return await runCandidate(modelsToTry[0]);
+    } catch (error) {
+      lastError = error;
+    }
+  }
   throw lastError;
 }
 
@@ -361,20 +369,32 @@ app.post("/api/autoscan", async (req, res) => {
     const ocrText = !isVercel && imageBuffer ? (await runLocalOcr(imageBuffer)).slice(0, 14000) : "";
     if (!isVercel && !ocrText && !domText) return res.status(422).json({ error: "No readable text found. Make the question larger and clearer, then scan again." });
 
-    const parseQuestions = (result) => {
-      let parsed;
-      const raw = result.response.text().trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+    const tryParseJson = (candidate) => {
+      if (!candidate) return null;
       try {
-        parsed = JSON.parse(raw);
+        return JSON.parse(candidate);
       } catch {
+        try {
+          return JSON.parse(candidate.replace(/\\(?!["\\/bfnrtu])/g, "\\\\"));
+        } catch {
+          return null;
+        }
+      }
+    };
+    const repairLatex = (text) => String(text || "")
+      .replace(/\f(?=[a-zA-Z])/g, "\\f")
+      .replace(/\x08(?=[a-zA-Z])/g, "\\b")
+      .replace(/\r(?=[a-zA-Z])/g, "\\r")
+      .replace(/\t(?=(?:imes|ext|heta|au|an|o\b|riangle|op|frac))/g, "\\t");
+
+    const parseQuestions = (result) => {
+      const raw = result.response.text().trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+      let parsed = tryParseJson(raw);
+      if (!parsed) {
         const start = raw.indexOf("{");
         const end = raw.lastIndexOf("}");
         if (start >= 0 && end > start) {
-          try {
-            parsed = JSON.parse(raw.slice(start, end + 1));
-          } catch {
-            parsed = null;
-          }
+          parsed = tryParseJson(raw.slice(start, end + 1));
         }
       }
       if (!parsed || !Array.isArray(parsed.questions)) {
@@ -385,10 +405,10 @@ app.post("/api/autoscan", async (req, res) => {
       return parsed.questions.slice(0, req.body?.firstOnly ? 1 : 20).map(q => {
         const rawAnswer = Array.isArray(q?.answer) ? q.answer.join("\n") : q?.answer;
         return {
-          question: String(q?.question || "Question not clearly detected").slice(0, 3000),
-          options: Array.isArray(q?.options) ? q.options.slice(0, 12).map(o => String(o).slice(0, 500)) : [],
-          answer: String(rawAnswer || "No reliable answer returned.").slice(0, 4000),
-          explanation: String(q?.explanation || "").slice(0, 4000)
+          question: repairLatex(q?.question || "Question not clearly detected").slice(0, 3000),
+          options: Array.isArray(q?.options) ? q.options.slice(0, 12).map(o => repairLatex(o).slice(0, 500)) : [],
+          answer: repairLatex(rawAnswer || "No reliable answer returned.").slice(0, 4000),
+          explanation: repairLatex(q?.explanation || "").slice(0, 4000)
         };
       });
     };
@@ -416,7 +436,7 @@ app.post("/api/autoscan", async (req, res) => {
       "- Multi-select ('Select all that apply' or square checkboxes, even if not explicitly stated, or when multiple options are valid): ignore any currently checked/selected box on screen and copy EVERY option marked T/True in `explanation` into `answer` (one per line).",
       "- Ordering / Arrange / Drag-and-Drop steps: return the COMPLETE ordered sequence from step 1 to the last step (numbered 1, 2, 3...) with the exact step text.",
       "- Short answer / fill-in-the-blank: give the exact concise answer.",
-      "For each question provide `question`, `options` (array of strings), `explanation` (concise step-by-step verification), and `answer` (string).",
+      "For each question provide `question`, `options` (array of strings), `explanation` (concise step-by-step verification), and `answer` (string). Escape any LaTeX backslashes as \\\\ in JSON strings (e.g. \\\\frac, \\\\alpha, \\\\beta, \\\\times).",
       'Return compact single-line JSON only (no indentation or pretty-printing), matching this exact schema: {"questions":[{"question":"...","options":["..."],"explanation":"...","answer":"..."}]}. If no question is detected, return {"questions":[]}.'
     ].join(" ");
 
