@@ -40,18 +40,25 @@ async function runLocalOcr(imageBuffer) {
 }
 const DEFAULT_FALLBACK_MODELS = [
   "gemini-3.8-flash",
-  "gemini-flash-latest",
   "gemini-3.5-flash-lite",
   "gemini-flash-lite-latest",
+  "gemini-flash-latest",
   "gemini-3-flash-preview"
 ];
-const MODEL_TIMEOUT_MS = 9000;
+const MODEL_TIMEOUT_MS = 10000;
+const HEDGE_AFTER_MS = 4500;
+const SLOW_MODEL_TTL_MS = 2 * 60 * 1000;
 const UNAVAILABLE_MODEL_TTL_MS = 15 * 60 * 1000;
 const MODEL_NAME_RE = /^[a-zA-Z0-9._-]{2,80}$/;
 const unavailableModels = new Map();
+const slowModels = new Map();
 
 function isModelUnavailableError(error) {
   return /404|not found|no longer available/i.test(String(error?.message || ""));
+}
+
+function isSlowOrBusyError(error) {
+  return /503|service unavailable|high demand|timeout|timed out|abort|429|rate.?limit/i.test(String(error?.message || ""));
 }
 
 function isRetryableModelError(error) {
@@ -64,6 +71,31 @@ function getCandidateModels(requestedModel = "") {
   const override = MODEL_NAME_RE.test(requestedModel) ? requestedModel : "";
   return [override, currentModelName, ...DEFAULT_FALLBACK_MODELS]
     .filter((name, index, arr) => name && arr.indexOf(name) === index);
+}
+
+function selectModelsToTry(candidates) {
+  const now = Date.now();
+  const activeModels = candidates.filter((name) => {
+    const blockedUntil = unavailableModels.get(name);
+    if (!blockedUntil) return true;
+    if (now >= blockedUntil) {
+      unavailableModels.delete(name);
+      return true;
+    }
+    return false;
+  });
+  const base = activeModels.length ? activeModels : candidates;
+  const healthy = [];
+  const demoted = [];
+  for (const name of base) {
+    const demotedUntil = slowModels.get(name);
+    if (demotedUntil && now < demotedUntil) demoted.push(name);
+    else {
+      if (demotedUntil) slowModels.delete(name);
+      healthy.push(name);
+    }
+  }
+  return [...healthy, ...demoted];
 }
 
 function maskApiKey(key) {
@@ -91,30 +123,71 @@ async function generateWithFallback(baseRequest, requestedModel = "") {
   if (!genAI) {
     throw new Error("Missing GEMINI_API_KEY in server environment variables.");
   }
-  const candidates = getCandidateModels(requestedModel);
-  const now = Date.now();
-  const activeModels = candidates.filter((name) => {
-    const blockedUntil = unavailableModels.get(name);
-    if (!blockedUntil) return true;
-    if (now >= blockedUntil) {
-      unavailableModels.delete(name);
-      return true;
-    }
-    return false;
-  });
-  const modelsToTry = activeModels.length ? activeModels : candidates;
+  const modelsToTry = selectModelsToTry(getCandidateModels(requestedModel));
 
-  let lastError;
-  for (const candidate of modelsToTry) {
+  const runCandidate = async (candidate) => {
+    const startedAt = Date.now();
     try {
       const candidateModel = genAI.getGenerativeModel({ model: candidate });
-      return await candidateModel.generateContent(baseRequest, { timeout: MODEL_TIMEOUT_MS });
+      const result = await candidateModel.generateContent(baseRequest, { timeout: MODEL_TIMEOUT_MS });
+      slowModels.delete(candidate);
+      return result;
     } catch (error) {
-      lastError = error;
       console.warn(`Model ${candidate} failed (${String(error?.message || "").split("\n")[0]})`);
       if (isModelUnavailableError(error)) {
         unavailableModels.set(candidate, Date.now() + UNAVAILABLE_MODEL_TTL_MS);
+      } else if (isSlowOrBusyError(error) || Date.now() - startedAt >= HEDGE_AFTER_MS) {
+        slowModels.set(candidate, Date.now() + SLOW_MODEL_TTL_MS);
       }
+      throw error;
+    }
+  };
+
+  let lastError;
+  let nextIndex = 0;
+
+  if (modelsToTry.length >= 2) {
+    const primary = modelsToTry[0];
+    const backup = modelsToTry[1];
+    nextIndex = 2;
+
+    const p0 = runCandidate(primary);
+    let hedgeTimer;
+    const raceWinner = await Promise.race([
+      p0.then(
+        (res) => ({ status: "ok", res }),
+        (err) => ({ status: "err", err })
+      ),
+      new Promise((resolve) => {
+        hedgeTimer = setTimeout(() => resolve({ status: "hedge" }), HEDGE_AFTER_MS);
+      })
+    ]);
+    clearTimeout(hedgeTimer);
+
+    if (raceWinner.status === "ok") return raceWinner.res;
+    if (raceWinner.status === "err") {
+      lastError = raceWinner.err;
+      if (!isRetryableModelError(raceWinner.err)) throw raceWinner.err;
+      nextIndex = 1;
+    } else {
+      slowModels.set(primary, Date.now() + SLOW_MODEL_TTL_MS);
+      const p1 = runCandidate(backup);
+      try {
+        return await Promise.any([p0, p1]);
+      } catch (aggErr) {
+        const errors = aggErr?.errors || [];
+        lastError = errors[errors.length - 1] || lastError;
+        const fatal = errors.find((e) => !isRetryableModelError(e));
+        if (fatal) throw fatal;
+      }
+    }
+  }
+
+  for (let i = nextIndex; i < modelsToTry.length; i++) {
+    try {
+      return await runCandidate(modelsToTry[i]);
+    } catch (error) {
+      lastError = error;
       if (!isRetryableModelError(error)) throw error;
     }
   }
@@ -264,18 +337,28 @@ app.post("/api/scan", async (req, res) => {
 
 app.post("/api/autoscan", async (req, res) => {
   try {
-    const imageData = req.body?.image;
-    if (typeof imageData !== "string" || !/^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/.test(imageData)) {
-      return res.status(400).json({ error: "A valid PNG/JPEG screenshot is required. Press Alt+X and retry." });
-    }
-    const match = imageData.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/);
-    const mimeType = match[1] === "jpg" ? "image/jpeg" : `image/${match[1]}`;
-    const imageBuffer = Buffer.from(match[2], "base64");
-    if (imageBuffer.length > 6 * 1024 * 1024) return res.status(413).json({ error: "Screenshot is too large. Zoom out or reduce the browser window size, then retry." });
-
     const domText = typeof req.body?.domText === "string" ? req.body.domText.slice(0, 12000).trim() : "";
+    const imageData = req.body?.image;
+    const hasImage = typeof imageData === "string" && imageData.length > 0;
+    let mimeType = "";
+    let base64Data = "";
+    let imageBuffer = null;
+
+    if (hasImage) {
+      const match = imageData.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/);
+      if (!match) {
+        return res.status(400).json({ error: "A valid PNG/JPEG screenshot is required. Press Alt+X and retry." });
+      }
+      mimeType = match[1] === "jpg" ? "image/jpeg" : `image/${match[1]}`;
+      base64Data = match[2];
+      imageBuffer = Buffer.from(base64Data, "base64");
+      if (imageBuffer.length > 6 * 1024 * 1024) return res.status(413).json({ error: "Screenshot is too large. Zoom out or reduce the browser window size, then retry." });
+    } else if (domText.length < 15) {
+      return res.status(400).json({ error: "A screenshot or readable question text is required. Press Alt+X and retry." });
+    }
+
     const requestedModel = typeof req.body?.model === "string" ? req.body.model.trim() : "";
-    const ocrText = !isVercel ? (await runLocalOcr(imageBuffer)).slice(0, 14000) : "";
+    const ocrText = !isVercel && imageBuffer ? (await runLocalOcr(imageBuffer)).slice(0, 14000) : "";
     if (!isVercel && !ocrText && !domText) return res.status(422).json({ error: "No readable text found. Make the question larger and clearer, then scan again." });
 
     const parseQuestions = (result) => {
@@ -342,7 +425,7 @@ app.post("/api/autoscan", async (req, res) => {
       : "";
 
     let questions = [];
-    if (isVercel) {
+    if (isVercel && base64Data) {
       const cloudPrompt = [
         baseRules,
         "Read the visible questions, options, ordering steps, and any diagrams, trees, charts, code panes, or figures from the screenshot and accessible webpage text.",
@@ -354,7 +437,7 @@ app.post("/api/autoscan", async (req, res) => {
           role: "user",
           parts: [
             { text: cloudPrompt },
-            { inlineData: { mimeType, data: match[2] } }
+            { inlineData: { mimeType, data: base64Data } }
           ]
         }],
         generationConfig: { responseMimeType: "application/json", temperature: 0, maxOutputTokens: 2048 }
@@ -362,10 +445,12 @@ app.post("/api/autoscan", async (req, res) => {
     } else if (ocrText || domText) {
       const textPrompt = [
         baseRules,
-        "Extract the visible questions from the supplied OCR and optional accessible webpage text.",
+        ocrText
+          ? "Extract the visible questions from the supplied OCR and optional accessible webpage text."
+          : "Read the question and options directly from the extracted webpage text below.",
         firstOnlyInstruction,
-        `OCR_TEXT:\n${ocrText}`,
-        `ACCESSIBLE_DOM_TEXT (secondary evidence; prefer visible question context):\n${domText}`
+        ocrText ? `OCR_TEXT:\n${ocrText}` : "",
+        `ACCESSIBLE_DOM_TEXT:\n${domText}`
       ].filter(Boolean).join("\n");
       questions = await generateParsedQuestions({
         contents: [{ role: "user", parts: [{ text: textPrompt }] }],
