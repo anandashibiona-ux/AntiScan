@@ -1,6 +1,7 @@
 (() => {
-  if (window.__askGeminiAutoScanInstalled) return;
-  window.__askGeminiAutoScanInstalled = true;
+  if (window.__askGeminiAutoScanActive?.()) return;
+  document.getElementById("ask-gemini-autoscan-host")?.remove();
+  window.__askGeminiAutoScanActive = () => Boolean(chrome.runtime?.id);
   const DEFAULT_SERVER = "https://anti-scan-omega.vercel.app";
   const DEFAULT_MODELS = [
     "gemini-flash-lite-latest",
@@ -542,19 +543,25 @@
     return extractDomSnapshot().domText;
   }
 
-  window.addEventListener("keydown", (event) => {
+  const onKeyDown = (event) => {
+    if (!chrome.runtime?.id) {
+      window.removeEventListener("keydown", onKeyDown, true);
+      return;
+    }
     if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.repeat) return;
-    if (!chrome.runtime?.id) return;
-    if (event.code === "KeyX") {
+    if (event.isComposing || event.getModifierState?.("AltGraph")) return;
+    const key = (event.key || "").toLowerCase();
+    if (event.code === "KeyX" || key === "x") {
       event.preventDefault();
       event.stopPropagation();
       chrome.runtime.sendMessage({ type: "AUTOSCAN_KEY_SCAN" }).catch(() => {});
-    } else if (event.code === "KeyS") {
+    } else if (event.code === "KeyS" || key === "s") {
       event.preventDefault();
       event.stopPropagation();
       chrome.runtime.sendMessage({ type: "AUTOSCAN_KEY_TOGGLE" }).catch(() => {});
     }
-  }, true);
+  };
+  window.addEventListener("keydown", onKeyDown, true);
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg?.type === "AUTOSCAN_PING") {
