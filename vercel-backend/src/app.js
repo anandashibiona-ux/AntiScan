@@ -2,16 +2,16 @@ import express from "express";
 import cors from "cors";
 import { GoogleGenerativeAI } from "@google/generative-ai";
 
-const DEFAULT_MODEL = "gemini-3.8-flash";
+const DEFAULT_MODEL = "gemini-flash-lite-latest";
 const DEFAULT_FALLBACK_MODELS = [
-  "gemini-3.8-flash",
-  "gemini-3.5-flash-lite",
   "gemini-flash-lite-latest",
-  "gemini-flash-latest",
-  "gemini-3-flash-preview"
+  "gemini-3.1-flash-lite",
+  "gemini-3.5-flash-lite",
+  "gemini-3.8-flash",
+  "gemini-flash-latest"
 ];
-const MODEL_TIMEOUT_MS = 10000;
-const HEDGE_AFTER_MS = 4500;
+const MODEL_TIMEOUT_MS = 7000;
+const HEDGE_AFTER_MS = 2400;
 const SLOW_MODEL_TTL_MS = 2 * 60 * 1000;
 const UNAVAILABLE_MODEL_TTL_MS = 15 * 60 * 1000;
 const MODEL_NAME_RE = /^[a-zA-Z0-9._-]{2,80}$/;
@@ -92,8 +92,8 @@ function selectModelsToTry(candidateModels) {
 }
 
 /**
- * Execute a Gemini generation request with hedged failover at 4.5s so a stalled
- * primary model never causes a 25-30s cascading timeout.
+ * Execute a Gemini generation request with hedged failover at 2.4s so a stalled
+ * primary model never causes a multi-second cascading timeout on timed quizzes.
  */
 async function generateWithFallback(baseRequest, requestedModel = "") {
   const { apiKey, hasValidKey, candidateModels } = getRuntimeConfig(requestedModel);
@@ -111,6 +111,7 @@ async function generateWithFallback(baseRequest, requestedModel = "") {
       const candidateModel = client.getGenerativeModel({ model: candidate });
       const result = await candidateModel.generateContent(baseRequest, { timeout: MODEL_TIMEOUT_MS });
       slowModels.delete(candidate);
+      if (result && typeof result === "object") result._usedModel = candidate;
       return result;
     } catch (error) {
       console.warn(`Model ${candidate} failed (${String(error?.message || "").split("\n")[0]})`);
@@ -277,7 +278,7 @@ const app = express();
 
 app.use(cors({
   origin(origin, callback) {
-    if (!origin || origin.startsWith("chrome-extension://")) {
+    if (!origin || origin.startsWith("chrome-extension://") || origin.startsWith("extension://")) {
       return callback(null, true);
     }
     const corsError = new Error("Origin not allowed");
@@ -398,13 +399,13 @@ app.post("/api/autoscan", async (req, res) => {
       "Use only visible questions, answer options, ordering steps, and any visible code editors or reference panes on screen (plus `VISIBLE_OR_DOM_CODE`, or `PREVIOUS_QUIZ_CODE` ONLY when a question asks about 'the provided implementation/code' and none is currently visible); ignore navigation, ads, unrelated paragraphs, browser UI, and page boilerplate.",
       "Preserve the original question order.",
       "Do not guess missing or unreadable text; say when something is unclear.",
-      "In `explanation`, verify EVERY step concisely BEFORE writing `answer`: (1) for letter/number/symbol ciphers or coded-language questions, write the exact 1-to-1 mapping or arithmetic shift for EVERY position 1..N, construct the encoded/decoded result character-by-character, and compare EVERY character left-to-right against every option (watch closely for swapped/transposed letters like GULNQ vs GULQN); (2) for code, trace line-by-line checking every branch and loop; (3) for math/logic, compute step-by-step; (4) watch for negative wording (NOT / EXCEPT / FALSE / INCORRECT / LEAST); (5) give a concise T/F verdict for each option.",
+      "In `explanation` (ultra-concise, <=35 words), verify EVERY step BEFORE writing `answer`: (1) for ciphers/codes, map every position 1..N and compare left-to-right against every option (watch swapped letters like GULNQ vs GULQN); (2) for code, trace line-by-line; (3) for math/logic, compute step-by-step; (4) watch negative wording (NOT/EXCEPT/FALSE/INCORRECT/LEAST); (5) list brief T/F verdict per option.",
       "Question-type formatting rules for `answer`:",
       "- Single-choice MCQ (round radio buttons or A/B/C/D cards): give the exact option label (e.g. A/B/C/D or 1/2/3/4) and exact option text as shown (never reword or invent options).",
       "- Multi-select ('Select all that apply' or square checkboxes, even if not explicitly stated, or when multiple options are valid): ignore any currently checked/selected box on screen and copy EVERY option marked T/True in `explanation` into `answer` (one per line).",
       "- Ordering / Arrange / Drag-and-Drop steps: return the COMPLETE ordered sequence from step 1 to the last step (numbered 1, 2, 3...) with the exact step text.",
       "- Short answer / fill-in-the-blank: give the exact concise answer.",
-      "For each question provide `question`, `options` (array of strings), `explanation` (concise step-by-step verification), and `answer` (string). Escape any LaTeX backslashes as \\\\ in JSON strings (e.g. \\\\frac, \\\\alpha, \\\\beta, \\\\times).",
+      "For each question provide `question`, `options` (array of strings), `explanation` (brief verification <=35 words), and `answer` (string). Escape any LaTeX backslashes as \\\\ in JSON strings (e.g. \\\\frac, \\\\alpha, \\\\beta, \\\\times).",
       'Return compact single-line JSON only (no indentation or pretty-printing), matching this exact schema: {"questions":[{"question":"...","options":["..."],"explanation":"...","answer":"..."}]}. If no question is detected, return {"questions":[]}.'
     ].join(" ");
 
@@ -437,15 +438,18 @@ app.post("/api/autoscan", async (req, res) => {
 
     const request = {
       contents: [{ role: "user", parts }],
-      generationConfig: { responseMimeType: "application/json", temperature: 0, maxOutputTokens: 2048 }
+      generationConfig: { responseMimeType: "application/json", temperature: 0, maxOutputTokens: 1400 }
     };
 
+    let genResult;
     let questions;
     try {
-      questions = parseAutoScanQuestions(await generateWithFallback(request, requestedModel), firstOnly);
+      genResult = await generateWithFallback(request, requestedModel);
+      questions = parseAutoScanQuestions(genResult, firstOnly);
     } catch (err) {
       if (err?.statusCode === 502) {
-        questions = parseAutoScanQuestions(await generateWithFallback(request, requestedModel), firstOnly);
+        genResult = await generateWithFallback(request, requestedModel);
+        questions = parseAutoScanQuestions(genResult, firstOnly);
       } else {
         throw err;
       }
@@ -461,7 +465,7 @@ app.post("/api/autoscan", async (req, res) => {
       });
     }
 
-    return res.json({ questions, ocrText: "" });
+    return res.json({ questions, ocrText: "", model: genResult?._usedModel || requestedModel || DEFAULT_MODEL });
   } catch (error) {
     console.error("AutoScan request failed:", error?.message || error);
     const mapped = mapGeminiError(
