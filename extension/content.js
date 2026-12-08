@@ -363,6 +363,7 @@
   function getDomFingerprint(domText) {
     const withoutTimers = (domText || "")
       .replace(/\b(?:time\s*(?:left|remaining)|timer|countdown)\s*:?\s*(?:\d+\s*(?:h|hr|hrs|hours?|m|min|mins|minutes?|s|sec|secs|seconds?)\s*|\d{1,2}:\d{2}(?::\d{2})?)+/gi, " ")
+      .replace(/\bskip\s*\(\s*\d+\s*(?:s|sec|secs)\s*\)/gi, " ")
       .replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, " ");
     const normalized = withoutTimers.replace(/\s+/g, " ").trim().slice(0, 400);
     return `${location.href}::${normalized}`;
@@ -412,7 +413,7 @@
     } catch { return ""; }
   }
 
-  const UI_CHROME_RE = /^(?:save\s*&\s*next|previous|next|skip|mark for review|clear response|submit quiz|end practice|show explanation|practice instructions|cancel|start|leave|continue here|saving\.{0,3}|saved)$/i;
+  const UI_CHROME_RE = /^(?:save\s*&\s*next|previous|next|skip(?:\s*\(\s*\d+\s*s?\s*\))?|submit|mark for review|clear response|submit quiz|end practice|show explanation|practice instructions|cancel|start|leave|continue here|saving\.{0,3}|saved)$/i;
 
   function cleanOptionText(raw) {
     return (raw || "")
